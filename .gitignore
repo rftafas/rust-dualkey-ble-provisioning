@@ -1,0 +1,37 @@
+# Rust / Cargo (root-level target if building from root)
+/target/
+/scratch/
+
+# IDE / editor
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment / secrets
+.env
+.env.local
+.env.*.local
+
+# Build artifacts (if any at root)
+*.elf
+*.bin
+*.map
+
+# Python (scripts in tools/ or similar)
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Backup
+*.bak
+*.rs.bk
+
+# Reference translation of ESP-IDF provisioning (not part of build)
+sources/

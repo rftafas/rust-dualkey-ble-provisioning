@@ -1,0 +1,4 @@
+version = 1
+firmware = "target/xtensa-esp32s3-none-elf/debug/app"
+wifi_ssid = ""
+wifi_pass = ""

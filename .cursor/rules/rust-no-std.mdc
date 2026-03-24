@@ -1,0 +1,12 @@
+---
+description: Rust no_std and ESP32-S3 project conventions
+globs: app/**/*.rs
+---
+
+# Rust no_std rules
+
+- **no_std only**: Do not use `std`. Use `#![no_std]` and `#![no_main]`; entry via `#[entry]`.
+- **alloc**: Use the `alloc` crate only where necessary (e.g. heap for MQTT/WiFi); avoid unnecessary allocations.
+- **Target**: ESP32-S3 (`xtensa-esp32s3-none-elf`). Use `esp-hal` and `esp-radio` from the esp-rs ecosystem (esp-wifi is being deprecated).
+- **Panic**: Keep panic handler as in the template (e.g. `esp_backtrace` with halt/abort). Do not switch to std panic.
+- **Build**: Cargo is configured in `app/` with `build-std = ["alloc", "core"]` and the esp toolchain (`rust-toolchain.toml`).

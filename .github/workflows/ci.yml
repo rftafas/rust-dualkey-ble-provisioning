@@ -1,0 +1,45 @@
+# CI: build firmware on push and PR. No hardware required.
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+env:
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+jobs:
+  build:
+    name: Build (ESP32-S3 no_std)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust for Xtensa
+        uses: esp-rs/xtensa-toolchain@v1
+        with:
+          default: true
+          buildtargets: esp32s3
+          ldproxy: false
+
+      - name: Build (release)
+        run: cargo build --release
+        working-directory: app
+
+      - name: Build (dev)
+        run: cargo build
+        working-directory: app
+
+  fmt:
+    name: Check format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check formatting
+        run: cargo fmt --manifest-path app/Cargo.toml --all -- --check

@@ -1,0 +1,11 @@
+---
+description: Where to find product spec and references
+globs: 
+---
+
+# Spec and references
+
+- **Product behavior and scope** are defined in `references/spec/product_spec.md`. When in doubt about goals, topics, or config, read the spec first.
+- **Design and setup docs** (product spec, env setup, and any other design md) live in `references/spec/`.
+- **Hardware details** (pinout, datasheet): see `references/` and the C demo [M5DualKey-UserDemo](https://github.com/m5stack/M5DualKey-UserDemo).
+- **Tools and SDK**: documented in `scratch/README.md` (no vendored SDK); step-by-step env setup in `references/spec/env_setup.md`.
