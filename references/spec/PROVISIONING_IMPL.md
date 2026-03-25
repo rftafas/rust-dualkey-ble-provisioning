@@ -7,26 +7,26 @@ bodies (SoftAP transport).  The **ESP BLE Provisioning** app supports both.
 
 ---
 
-## Current transport: SoftAP (HTTP)
+## Current transports: SoftAP (HTTP) + BLE (GATT), concurrent
 
-**Code:** `app/src/wifi_ap_prov.rs`, `app/src/esp_prov/` (`protocomm.rs`, `sec1.rs`).
+**Code:** `app/src/esp_prov/wifi_ap.rs`, `app/src/esp_prov/ble_prov.rs`, plus `protocomm.rs`, `sec1.rs`, `gatt.rs` under `app/src/esp_prov/`. `main.rs` runs both with `embassy_futures::select::select`; **first transport to deliver WiFi credentials wins**.
 
-When button 1 is held for 10 s:
+When **button 1 alone** is held **~3 s** (`LONG_HOLD_MS` in `button_panel.rs`):
 
-1. The device does a one-shot WiFi scan (to populate `/prov-scan` results).
-2. WiFi is switched to **AP mode** with SSID **`DualKey`** at **192.168.4.1/24**.
-3. A DHCP server is started on UDP port 67 (`edge-dhcp`).
-4. An HTTP server listens on TCP port 80.
-5. The phone opens the **ESP BLE Provisioning** app, selects **SoftAP** transport, and connects
-   to the `DualKey` network.
-6. The app exchanges protocomm messages over HTTP POST; the device validates the PoP PIN
-   (`abcd1234`), receives the target SSID and password, and reboots.
+1. BLE HID is stopped so the radio can run provisioning.
+2. The device does a one-shot WiFi scan (to populate `/prov-scan` results on the SoftAP path).
+3. **SoftAP:** WiFi **AP mode** with SSID **`PROV_DualKey`** at **192.168.4.1/24**, DHCP on UDP 67, HTTP on TCP 80.
+4. **BLE:** Advertises **`PROV_DualKey`** with the Espressif provisioning service UUID; GATT endpoints mirror protocomm.
+5. The phone uses the **ESP BLE Provisioning** app with **SoftAP** or **BLE** transport and PoP **`abcd1234`**.
+6. The app exchanges protocomm messages (HTTP POST or GATT writes); after sec1, the device receives the target SSID and password, then the firmware **reboots** when the provisioning session ends.
 
-**QR code payload** (scan in the app instead of searching manually):
+**QR code payload (SoftAP)** (scan in the app instead of searching manually):
 
 ```
-{"ver":"v1","name":"DualKey","pop":"abcd1234","transport":"softap"}
+{"ver":"v1","name":"PROV_DualKey","pop":"abcd1234","transport":"softap"}
 ```
+
+**QR payload (BLE)** uses the same `name` with `"transport":"ble"`.
 
 ### HTTP endpoints
 
@@ -75,7 +75,7 @@ PoP-derived AES-256-CTR):
    (`PostHandshakeCipher`).  All subsequent messages are encrypted in-place.
 
 ```rust
-// sec1 API used by wifi_ap_prov (and formerly by ble_prov_loop):
+// sec1 API used by esp_prov SoftAP and BLE transports:
 let resp = sec1::handle_session(request_bytes, &mut state, rng, pop, &mut resp_buf);
 let cipher = state.post_handshake_cipher(); // Some after Cmd1 succeeds
 cipher.apply(&mut plaintext_slice);         // encrypt/decrypt in-place
@@ -99,35 +99,19 @@ bytes; the caller encrypts/decrypts with `PostHandshakeCipher`.
 
 ## WiFi scan cache
 
-Before switching to AP mode, `wifi_ap_prov::run` briefly starts WiFi in STA mode,
+Before switching to AP mode, `esp_prov::wifi_ap::run` briefly starts WiFi in STA mode,
 calls `controller.scan_with_config`, and caches up to 16 results in
 `esp_prov::cache_scan_results`.  The cached results are served via `/prov-scan` so
 the provisioning app can show nearby networks.
 
 ---
 
-## Future: dual transport (BLE + SoftAP simultaneously)
+## Dual transport status
 
-A natural next step is to run **both** transports at once and let the first one to
-complete win.  The current `wifi_ap_prov::run()` already returns a `Future`; the BLE
-provisioning loop (`ble_prov_loop` in the archived code) was the same.  The
-implementation reduces to a `select`:
-
-```rust
-// Sketch — not yet implemented
-let result = embassy_futures::select::select(
-    wifi_ap_prov::run(&mut controller, ap_device, &spawner, &mut rng, &key1),
-    esp_prov::ble_prov_loop(adapter, on_apply, &mut rng),
-).await;
-```
-
-The app receives whichever channel the phone used; the other future is dropped (and
-its radio resources freed on reboot).
-
-This would require the BLE prov loop to be reintroduced alongside the SoftAP server,
-and the `BT` peripheral to be acquired alongside the AP device when provisioning is
-entered.  Both existed simultaneously in earlier firmware revisions; the BLE code
-remains in the repository for reference (`scratch/app_main.rs`, archived gatt.rs).
+**Implemented:** SoftAP and BLE provisioning run **concurrently** from `main.rs` via
+`select(esp_prov::ble_prov::run(...), esp_prov::wifi_ap::run(...))`. Whichever side
+returns credentials first ends the session; the device saves WiFi credentials (if any)
+and reboots.
 
 ---
 
@@ -160,7 +144,7 @@ Sketch of the intended API:
 use esp_wifi_provisioning::{Provisioning, Transport, Options};
 
 let creds = Provisioning::new(Options {
-    device_name: "DualKey",
+    device_name: "PROV_DualKey",
     pop:         "abcd1234",
     timeout:     Duration::from_secs(300),
 })

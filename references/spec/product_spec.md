@@ -30,35 +30,35 @@ Firmware for the M5 Dual Key (ESP32-S3): WiFi provisioning via SoftAP (Espressif
   - **Connected via WiFi** → device sends **MQTT** (key press, LED state).
   - **Connected via BT** and not in provisioning mode → sends **0/1** via BLE HID.
   - **WiFi and BT coexist**; one button press can drive both MQTT and HID when both links are up.
-  - Holding **button 1 alone for 10 s** enters **WiFi provisioning** (device creates a SoftAP `DualKey`; use the ESP BLE Provisioning app with **SoftAP** transport; no config wipe; 5 min timeout or cancel **reboots**).
-  - Holding **button 2 alone for 10 s** enters **Bluetooth pairing** so the host can bond with the device; on success the device **reboots** and then runs a **BLE HID keyboard** (keys **0** / **1**) when the host reconnects. **5 min** pairing timeout returns to normal without bond.
-  - Holding **both buttons for 10 s** performs a **factory reset**: clears WiFi credentials and BLE bond from NVS, then **reboots**.
+  - Holding **button 1 alone for ~3 s** (see `LONG_HOLD_MS` in `button_panel.rs`) enters **WiFi provisioning**: **SoftAP** SSID **`PROV_DualKey`** and **BLE GATT** provisioning run **together**; the ESP BLE Provisioning app may use **SoftAP** or **BLE** transport (same PoP); no config wipe; 5 min timeout or cancel **reboots**.
+  - Holding **button 2 alone for ~3 s** clears the stored BLE bond, assigns a **new random BLE address**, and restarts the **BLE HID** stack so the host can pair fresh with **`DualKey`** (keyboard keys **0** / **1**). **No reboot** (only an internal stack restart). LEDs **blink blue** until pairing completes.
+  - Holding **both buttons for ~3 s** performs a **factory reset**: clears WiFi credentials and BLE bond from NVS, then **reboots**.
   - **RGB status colors** (WS2812): based on **live** links (not NVS alone): **red** = no **IPv4** on Wi‑Fi (e.g. no DHCP yet) and no BLE HID link; **yellow** = HID connected but no Wi‑Fi IPv4; **orange** = Wi‑Fi has an address but no HID link; **green** = **both** IPv4 **and** HID; **blinking blue** = WiFi provisioning or Bluetooth pairing.
 
 ---
 
 ## Operating modes
 
-The device has **three** modes. Transitions:
+The device has **four** top-level behaviors (three sustained modes plus factory reset). Transitions:
 
 - **Normal operation** — After boot or after returning from provisioning / BT pairing timeout or successful bond. Buttons toggle logical LED state and MQTT as before. WS2812 pixels show **connectivity status color** (see [Buttons and LEDs](#buttons-and-leds)): red / yellow / orange / green from **live** Wi‑Fi **IPv4** (DHCP) + BLE HID link (not NVS-only, not 802.11 associate-only); each pixel is brighter when that key’s LED is logically ON, dimmer when OFF. If connected via WiFi → send MQTT (key press, LED state). If connected via BT and not in a pairing/provisioning mode → send 0/1 via BLE HID. Both can apply at once when both links are up.
-- **WiFi provisioning mode** — Entered when **button 1 alone** is held for more than **10 s**. Stored WiFi and MQTT config are **not** cleared. Device creates a SoftAP named **`DualKey`** at **192.168.4.1**, starts a DHCP server, and serves the Espressif **protocomm** protocol over HTTP (same payload format as BLE, different transport). **LEDs blink blue**; no button/MQTT/HID during provisioning. Connect your phone to the `DualKey` network and open the **ESP BLE Provisioning** app — select **SoftAP** transport and enter PoP **`abcd1234`**. If provisioning completes, credentials are saved and the device **reboots**. If **5 minutes** elapse or button 1 is pressed, the device also **reboots** (AP and stack resources are consumed; a reset is required to restore normal WiFi). **Future:** both SoftAP and BLE may run simultaneously; the first transport to complete wins.
-- **Bluetooth pairing mode** — Entered when **button 2 alone** is held for more than **10 s**. Device advertises a minimal GATT (Battery service) as **`M5-DualKey`**, **blinks blue**, and is **bondable** so the OS can complete pairing. If a bond is established, the device saves bond state to NVS and **reboots**; after reboot it advertises **HID (0x1812)** so the bonded host can reconnect and receive **keyboard** scancodes **0** and **1** for the two keys. If **5 minutes** elapse without a bond, it returns to normal operation (no reboot). **Note:** Like WiFi provisioning, awkward BLE sessions can **consume the BT controller until reboot**; a reboot is always safe.
-- **Factory reset** — Entered when **both buttons** are held for more than **10 s**. Clears WiFi credentials and BLE bond (including cryptographic keys) from NVS, then **reboots** into a clean state.
+- **WiFi provisioning mode** — Entered when **button 1 alone** is held for **~3 s**. Stored WiFi and MQTT config are **not** cleared. **SoftAP** (SSID **`PROV_DualKey`**, **192.168.4.1**) with HTTP **protocomm** and **BLE** advertising **`PROV_DualKey`** with the Espressif provisioning GATT run **concurrently**; **whichever transport delivers credentials first wins**. **LEDs blink blue**; BLE HID is stopped for the session. Use the **ESP BLE Provisioning** app with **SoftAP** or **BLE** and PoP **`abcd1234`**. If provisioning completes, credentials are saved and the device **reboots**. If **5 minutes** elapse or button 1 is pressed (cancel), the device also **reboots** (AP/stack resources are consumed; a reset is required to restore normal WiFi).
+- **Bluetooth re-pair (button 2 long hold)** — Entered when **button 2 alone** is held for **~3 s** while **button 1 is not** held. Clears the BLE bond (and related NVS state), draws a **new random static address**, and restarts the **BLE HID** task. The device advertises as **`DualKey`** as a **HID keyboard (0x1812)** with **Battery (0x180F)** so hosts (e.g. Android) complete GATT setup. **LEDs blink blue** until a new bond is stored. **No full device reboot** on success; bond persistence runs from the main loop. If a central connects but **SMP pairing does not finish**, firmware disconnects after **~30 s** per attempt and keeps re-advertising (unlike the provisioning **5 minute** window).
+- **Factory reset** — Entered when **both buttons** are held for **~3 s**. Clears WiFi credentials and BLE bond (including cryptographic keys) from NVS, then **reboots** into a clean state.
 
 State flow (text, for viewers that do not render Mermaid):
 
 ```text
   [*] --> Normal operation    (boot or after timeout / bond / reboot after WiFi prov)
-  Normal operation --> WiFi provisioning   (button 1 alone 10 s)
-  Normal operation --> BT pairing          (button 2 alone 10 s)
-  Normal operation --> Factory reset       (both buttons 10 s → clears WiFi + bond NVS → reboot)
+  Normal operation --> WiFi provisioning   (button 1 alone ~3 s)
+  Normal operation --> BT re-pair          (button 2 alone ~3 s)
+  Normal operation --> Factory reset       (both buttons ~3 s → clears WiFi + bond NVS → reboot)
   WiFi provisioning --> Normal operation   (5 min timeout or cancel → reboot; success → reboot)
   BT pairing --> Normal operation          (bond → reboot → HID; or 5 min timeout → normal)
 
   Normal operation:  Status LED colors; buttons/LED toggle; WiFi → MQTT; BT → 0/1 HID
-  WiFi provisioning: SoftAP "DualKey" + HTTP; ESP BLE Prov app (SoftAP); blue blink; always reboots on exit
-  BT pairing:        System Bluetooth UI; blue blink; bond → reboot → HID; 5 min timeout → normal
+  WiFi provisioning: SoftAP "PROV_DualKey" + BLE "PROV_DualKey" (race); ESP BLE Prov app; blue blink; always reboots on exit
+  BT re-pair:        Clear bond + new addr; HID "DualKey"; OS Bluetooth UI; blue blink until bonded; no reboot on success
   Factory reset:     Clears WiFi credentials + BLE bond from NVS → reboot
 ```
 
@@ -69,15 +69,15 @@ State flow (text, for viewers that do not render Mermaid):
 stateDiagram-v2
   direction LR
   [*] --> NormalOp : boot / timeout / bond / reboot
-  NormalOp --> WiFiProv : both buttons 10s
-  NormalOp --> BtPair : single button 10s
-  WiFiProv --> NormalOp : 5 min timeout (reboot)
-  WiFiProv --> Reboot : BLE provision success
+  NormalOp --> WiFiProv : button 1 alone ~3s
+  NormalOp --> BtPair : button 2 alone ~3s
+  NormalOp --> Reboot : both ~3s factory reset
+  WiFiProv --> Reboot : success / 5 min timeout / cancel
   Reboot --> NormalOp : boot
-  BtPair --> NormalOp : bond or 5 min timeout
+  BtPair --> NormalOp : bond saved (no reboot) or keep advertising
   note right of NormalOp : Status colors; toggle; WiFi→MQTT; BT→HID
-  note right of WiFiProv : SoftAP DualKey; ESP BLE Prov app (SoftAP); blue blink
-  note right of BtPair : M5-DualKey; bond→reboot→HID 0/1
+  note right of WiFiProv : SoftAP+BLE PROV_DualKey; first transport wins; blue blink
+  note right of BtPair : DualKey HID; clear bond + new addr; blue blink
 ```
 
 </details>
@@ -95,8 +95,8 @@ Implementation details: [PROVISIONING_IMPL.md](PROVISIONING_IMPL.md).
 
 ### SoftAP provisioning
 
-1. Hold **button 1 for 10 s** — the device creates a WiFi AP named **`DualKey`**.
-2. On your phone: connect to the **`DualKey`** WiFi network.
+1. Hold **button 1 for ~3 s** — the device starts provisioning: WiFi AP **`PROV_DualKey`** and BLE **`PROV_DualKey`** (use either transport in the app).
+2. On your phone (SoftAP path): connect to the **`PROV_DualKey`** WiFi network.
 3. Open the **ESP BLE Provisioning** app, tap **Provision Device**, choose **SoftAP** transport.
 4. Enter PoP (proof-of-possession) **`abcd1234`** when prompted.
 5. Select your home WiFi network and enter its password — the app sends credentials to the device.
@@ -105,12 +105,12 @@ Implementation details: [PROVISIONING_IMPL.md](PROVISIONING_IMPL.md).
 Or scan the QR code in the app's scanner instead of searching manually:
 
 ```
-{"ver":"v1","name":"DualKey","pop":"abcd1234","transport":"softap"}
+{"ver":"v1","name":"PROV_DualKey","pop":"abcd1234","transport":"softap"}
 ```
 
 - **Phone app**: [Android (Play Store)](https://play.google.com/store/apps/details?id=com.espressif.provble) · [iOS (App Store)](https://apps.apple.com/us/app/esp-ble-provisioning/id1473590141)
 - **Protocol**: Espressif protocomm + SoftAP transport. See [ESP-IDF provisioning](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-reference/provisioning/wifi_provisioning.html), [Android provisioning repo](https://github.com/espressif/esp-idf-provisioning-android).
-- **Future:** both SoftAP and BLE transports may run in parallel; whichever the phone uses first wins.
+- **Concurrent transports:** SoftAP and BLE provisioning both run; whichever the phone completes first wins.
 
 ---
 
@@ -193,10 +193,10 @@ Payload: ON  |  OFF
 
 ### Entering WiFi provisioning, Bluetooth pairing, or factory reset
 
-- **WiFi provisioning:** **Button 1 alone** held for more than **10 seconds** (see [Operating modes](#operating-modes)). Stored WiFi and MQTT config are **not** cleared. The device **blinks blue** and creates a SoftAP `DualKey` for the ESP BLE Provisioning app (SoftAP transport). The device **always reboots** when provisioning ends — on success (credentials saved), on 5-minute timeout, or on button 1 cancel.
-- **Bluetooth pairing:** **One** button only held for more than **10 seconds** (not both — both keys start WiFi provisioning). The device **blinks blue** and advertises as **`M5-DualKey`**. On bond success, bond state is stored in NVS and the device **reboots** into HID mode; on **5 minute** timeout, pairing mode ends without changing the bond flag.
-- **Stale BLE bond (host forgot device, firmware still “bonded”):** If NVS still says bonded, the radio is used for **HID** and normal Battery pairing cannot start. Hold **button 2** for **10 s** again: the firmware **clears the bond flag in NVS** and **reboots** so you can pair from scratch (remove **`M5-DualKey`** on the host if it still appears). This is the same gesture as pairing when `BT` is free; when `BT` is busy **and** NVS bonded, it becomes a **reset bond** action instead of opening pairing.
-- **Factory reset:** **Both buttons** held for more than **10 seconds**. Clears WiFi credentials and BLE bond (flag + crypto keys) from NVS, then **reboots** (red LED, ready to provision from scratch).
+- **WiFi provisioning:** **Button 1 alone** held **~3 s** (see [Operating modes](#operating-modes)). Stored WiFi and MQTT config are **not** cleared. The device **blinks blue**, runs **SoftAP `PROV_DualKey`** and **BLE provisioning** together, and **always reboots** when provisioning ends — on success (credentials saved), on 5-minute timeout, or on button 1 cancel.
+- **Bluetooth re-pair:** **Button 2 alone** held **~3 s** (not with button 1 — **both** keys held is **factory reset**, not provisioning). Clears the bond in NVS, sets a **new BLE address**, and restarts **HID** advertising as **`DualKey`**. **No reboot** on success. Use the OS Bluetooth UI to pair the keyboard; stalled SMP on a connection attempt times out after **~30 s** and advertising resumes.
+- **Stale BLE bond (host forgot device, firmware still “bonded”):** Use the same **button 2 ~3 s** gesture: firmware **clears bond state and keys in NVS** and applies a **new address** so you can pair again (remove the old **`DualKey`** entry on the host if it still appears).
+- **Factory reset:** **Both buttons** held **~3 s**. Clears WiFi credentials and BLE bond (flag + crypto keys) from NVS, then **reboots** (status LED per firmware; ready to provision from scratch).
 
 In **normal operation**, button/LED toggle, MQTT, and BLE HID behave as described in this document.
 
@@ -204,7 +204,7 @@ In **normal operation**, button/LED toggle, MQTT, and BLE HID behave as describe
 
 ## BT to computer
 
-**Pairing:** Use **Bluetooth pairing mode** (single button 10 s) so the OS can bond with the device; the advertised name is **`M5-DualKey`**. Bonding state is stored in NVS (`ble` namespace). If the **host removed** the device but NVS still says bonded, **single-button 10 s** clears NVS and reboots so pairing works again (see [Entering WiFi provisioning or Bluetooth pairing](#entering-wifi-provisioning-or-bluetooth-pairing)). Full **bond/encryption key persistence** in the controller stack may still need alignment with the host; NVS only tracks UX state for HID vs pairing mode.
+**Pairing:** The device advertises as **`DualKey`** (BLE HID keyboard). First-time pairing or **button 2 long hold (~3 s)** clears NVS bond and applies a **new BLE address** so the OS can pair again. Bonding state and keys are stored in NVS (`ble` namespace). If the **host removed** the device but NVS still says bonded, use **button 2 ~3 s** (see [Entering WiFi provisioning or Bluetooth pairing](#entering-wifi-provisioning-or-bluetooth-pairing)). Full **bond/encryption key persistence** in the controller stack may still need alignment with the host; NVS tracks bond material the firmware saves.
 
 When the device is **connected by Bluetooth to a computer** and **not in provisioning or pairing mode**:
 
@@ -236,7 +236,7 @@ When the device is **connected by Bluetooth to a computer** and **not in provisi
 ## Software
 
 - **Stack**: `no_std` Rust; **esp-hal**, **esp-radio** (WiFi + BLE).
-- **Provisioning**: Espressif protocomm over **SoftAP + HTTP** (transport: `softap`).  Protocol: sec1 (Curve25519 + AES-256-CTR), WiFi config + scan protobuf.  App: ESP BLE Provisioning (SoftAP mode).  Protocol modules (`sec1.rs`, `protocomm.rs`) are transport-agnostic; a future dual-transport mode (SoftAP + BLE simultaneously) would add only the BLE GATT server on top.  Long-term: extract into a standalone crate that accepts a trigger and one or more transports.
+- **Provisioning**: Espressif protocomm over **SoftAP + HTTP** and **BLE GATT** concurrently (`app/src/esp_prov/`). SSID and BLE name **`PROV_DualKey`**. Protocol: sec1 (Curve25519 + AES-256-CTR), WiFi config + scan protobuf. App: ESP BLE Provisioning (**SoftAP** or **BLE** transport). Protocol modules (`sec1.rs`, `protocomm.rs`) are transport-agnostic. Long-term: extract into a standalone crate that accepts a trigger and one or more transports.
 - **MQTT**: no_std-capable MQTT client; config from NVS (set via config page). Reconnect to broker when WiFi is restored after disconnect. When WiFi or the broker is unavailable, key press and LED state MQTT messages are **dropped** (not queued) until connected.
 - **Reference**: For no_std provisioning ideas, see e.g. [esp32_rust_provisioning](https://github.com/mzakharo/esp32_rust_provisioning) (Rust WiFi provisioning on ESP32).
 

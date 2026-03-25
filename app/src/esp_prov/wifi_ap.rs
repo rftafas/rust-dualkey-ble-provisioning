@@ -356,7 +356,7 @@ where
     let http_fut = http_prov_server(stack, rng);
     let timeout_fut = Timer::after(Duration::from_millis(PROV_TIMEOUT_MS));
     let cancel_fut = async {
-        // Ignore the key for a debounce window (user just released the 10s hold).
+        // Ignore the key for a debounce window (user just released the 3s hold).
         Timer::after(Duration::from_millis(CANCEL_IGNORE_MS)).await;
         let mut prev = false; // assume released after the ignore window
         loop {

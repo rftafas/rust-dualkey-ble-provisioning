@@ -150,7 +150,7 @@ fn find_file_in_dir(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
 
 ### Step 5: Implement main loop and modules
 
-- **main.rs**: init heap, HAL, logger, GPIO (buttons, LED power), RMT + WS2812, then `esp_rtos::start(timg0.timer0)` and `esp_radio::init()` / `esp_radio::wifi::new()`. Main loop: read buttons, toggle LED state, drive WS2812, call MQTT/BLE stubs, and gate provisioning (hold both buttons 10 s to enter provisioning mode).
+- **main.rs**: init heap, HAL, logger, GPIO (buttons, LED power), RMT + WS2812, then `esp_rtos::start(timg0.timer0)` and `esp_radio::init()` / `esp_radio::wifi::new()`. Main loop: read buttons, toggle LED state, drive WS2812, MQTT, BLE HID; **button 1 alone ~3 s** → WiFi provisioning (SoftAP **`PROV_DualKey`** + BLE race); **button 2 alone ~3 s** → BLE re-pair; **both ~3 s** → factory reset.
 - Add modules as needed: **pins.rs** (GPIO constants), **mqtt.rs**, **ble_hid.rs**, **config_page.rs**, **provisioning.rs**.
 
 ---
