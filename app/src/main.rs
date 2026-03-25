@@ -354,12 +354,10 @@ async fn main(spawner: Spawner) -> ! {
                             }
                             ble_hid::drain_bt_bond_save(&mut nvs);
                             ble_hid::drain_bond_info_save(&mut nvs);
-                            // `embassy_futures::select` already dropped the losing future; BLE/AP
-                            // stacks are torn down before we get here — see `[ble_prov] ix:` logs.
-                            //
-                            // `esp_prov` does not reset; only this app decides what happens next.
-                            // For now: no reboot — let the provisioning app confirm success first.
-                            log::info!("[prov] provisioning done — NOT rebooting (debug); power-cycle to apply credentials");
+                            // `select` has dropped the losing transport; BLE/AP stacks are idle here.
+                            log::info!("[prov] rebooting…");
+                            Timer::after(Duration::from_millis(150)).await;
+                            software_reset();
                         } else {
                             log::warn!("[prov] AP interface already used this session; factory reset to re-provision");
                         }

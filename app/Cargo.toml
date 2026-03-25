@@ -57,7 +57,7 @@ rand_core09 = { package = "rand_core", version = "0.9", default-features = false
 
 [features]
 default = []
-# Verbose `[ble_prov] ix:` logs; main skips `software_reset()` after provisioning (app policy).
+# Extra provisioning protocol logs (sec1 / protocomm / BLE HCI); not the default hot path.
 ble_prov_debug = []
 
 [profile.dev]

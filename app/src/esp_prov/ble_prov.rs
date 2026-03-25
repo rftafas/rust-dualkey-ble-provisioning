@@ -27,50 +27,10 @@ const ACL_SLOTS: usize = 6;
 const CONNS: usize = 2;
 const CHANNELS: usize = 4;
 
-/// Hex prefix for serial correlation with the ESP app (no alloc).
-fn ix_hex(data: &[u8]) -> heapless::String<256> {
-    const MAX: usize = 48;
-    use core::fmt::Write;
-    let mut s = heapless::String::new();
-    let n = data.len().min(MAX);
-    for b in &data[..n] {
-        let _ = write!(&mut s, "{:02x}", b);
-    }
-    if data.len() > MAX {
-        let _ = write!(&mut s, "+{}B", data.len() - MAX);
-    }
-    s
-}
-
-fn ix_handle_name(h: u16, session_h: u16, config_h: u16, scan_h: u16, ver_h: u16) -> &'static str {
-    if h == session_h {
-        "session"
-    } else if h == config_h {
-        "config"
-    } else if h == scan_h {
-        "scan"
-    } else if h == ver_h {
-        "proto-ver"
-    } else {
-        "other(cccd?)"
-    }
-}
-
-fn ix_log_notify(tag: &str, payload: &[u8], res: &Result<(), trouble_host::Error>) {
-    match res {
-        Ok(()) => log::info!(
-            "[ble_prov] ix: NOTIFY ok {} len={} {}",
-            tag,
-            payload.len(),
-            ix_hex(payload)
-        ),
-        Err(e) => log::warn!(
-            "[ble_prov] ix: NOTIFY FAIL {} len={} {:?} {}",
-            tag,
-            payload.len(),
-            e,
-            ix_hex(payload)
-        ),
+#[inline]
+fn log_notify_err(ctx: &str, r: &Result<(), trouble_host::Error>) {
+    if let Err(e) = r {
+        log::warn!("[ble_prov] notify {} failed: {:?}", ctx, e);
     }
 }
 
@@ -211,7 +171,7 @@ where
                 let mut v = HVec::<u8, 128>::new();
                 let _ = v.extend_from_slice(PROTO_VER_JSON);
                 let r = ver_char.notify(&gatt, &v).await;
-                ix_log_notify("proto-ver@connect", v.as_slice(), &r);
+                log_notify_err("proto-ver@connect", &r);
             }
 
             'conn: loop {
@@ -222,12 +182,6 @@ where
                     }
                     GattConnectionEvent::Gatt { event } => match event {
                         GattEvent::Read(ev) => {
-                            let h = ev.handle();
-                            log::info!(
-                                "[ble_prov] ix: READ h={} ({})",
-                                h,
-                                ix_handle_name(h, session_h, config_h, scan_h, ver_h)
-                            );
                             let _ = ev.accept();
                         }
                         GattEvent::Write(ev) => {
@@ -240,13 +194,6 @@ where
                                 req[..n].copy_from_slice(&d[..n]);
                                 n
                             };
-                            log::info!(
-                                "[ble_prov] ix: WRITE h={} ({}) len={} wire={}",
-                                handle,
-                                ix_handle_name(handle, session_h, config_h, scan_h, ver_h),
-                                req_len,
-                                ix_hex(&req[..req_len])
-                            );
                             let _ = ev.accept();
 
                             if handle == session_h {
@@ -263,13 +210,13 @@ where
                                         let mut v = HVec::<u8, 256>::new();
                                         let _ = v.extend_from_slice(resp);
                                         let r = session_char.notify(&gatt, &v).await;
-                                        ix_log_notify("session/sec1", v.as_slice(), &r);
+                                        log_notify_err("session", &r);
                                     }
                                     sec1::SessionResponse::Sec0 => {
                                         let mut v = HVec::<u8, 256>::new();
                                         let _ = v.extend_from_slice(&SESSION_RESPONSE_SEC0);
                                         let r = session_char.notify(&gatt, &v).await;
-                                        ix_log_notify("session/sec0", v.as_slice(), &r);
+                                        log_notify_err("session/sec0", &r);
                                     }
                                 }
                             } else if handle == config_h {
@@ -302,19 +249,10 @@ where
                                 let mut v = HVec::<u8, 256>::new();
                                 let _ = v.extend_from_slice(&resp_buf[..resp_len]);
                                 let r = config_char.notify(&gatt, &v).await;
-                                ix_log_notify(
-                                    if done { "config/get_status(done)" } else { "config" },
-                                    v.as_slice(),
-                                    &r,
-                                );
+                                log_notify_err(if done { "config(done)" } else { "config" }, &r);
 
                                 if done {
-                                    // Trace shows WRITE → NOTIFY → READ for every earlier config step; after
-                                    // GetStatus we used to `return` immediately, so `select()` dropped the
-                                    // runner before the phone's READ was served — the app then errors.
-                                    log::info!(
-                                        "[ble_prov] GetStatus notified — waiting for config READ (max 3s)…"
-                                    );
+                                    log::info!("[ble_prov] GetStatus sent — waiting for config READ (max 3s)");
                                     let deadline = Instant::now() + Duration::from_secs(3);
                                     'wait_read: loop {
                                         let now = Instant::now();
@@ -332,7 +270,7 @@ where
                                             Either::First(evt) => match evt {
                                                 GattConnectionEvent::Disconnected { reason } => {
                                                     log::info!(
-                                                        "[ble_prov] ix: disconnect after GetStatus 0x{:02x}",
+                                                        "[ble_prov] disconnected during GetStatus wait 0x{:02x}",
                                                         reason.into_inner()
                                                     );
                                                     return Some((
@@ -343,18 +281,10 @@ where
                                                 GattConnectionEvent::Gatt { event } => match event {
                                                     GattEvent::Read(ev) => {
                                                         let h = ev.handle();
-                                                        log::info!(
-                                                            "[ble_prov] ix: READ h={} ({})",
-                                                            h,
-                                                            ix_handle_name(
-                                                                h, session_h, config_h, scan_h,
-                                                                ver_h,
-                                                            )
-                                                        );
                                                         let _ = ev.accept();
                                                         if h == config_h {
                                                             log::info!(
-                                                                "[ble_prov] post-GetStatus READ on config — now waiting for phone to disconnect (max 10s)…"
+                                                                "[ble_prov] GetStatus READ done — waiting for phone disconnect (max 10s)"
                                                             );
                                                             // Phone has the final response.
                                                             // Keep the BLE link alive until the phone
@@ -372,7 +302,7 @@ where
                                                                     Either::Second(_) => break,
                                                                     Either::First(GattConnectionEvent::Disconnected { reason }) => {
                                                                         log::info!(
-                                                                            "[ble_prov] phone disconnected after GetStatus 0x{:02x} — success",
+                                                                            "[ble_prov] phone disconnected 0x{:02x} (provisioning complete)",
                                                                             reason.into_inner()
                                                                         );
                                                                         break;
@@ -440,20 +370,18 @@ where
                                 let mut v = HVec::<u8, 512>::new();
                                 let _ = v.extend_from_slice(&scan_resp[..sr_len]);
                                 let r = scan_char.notify(&gatt, &v).await;
-                                ix_log_notify("scan", v.as_slice(), &r);
+                                log_notify_err("scan", &r);
                             } else if handle == ver_h {
                                 let mut v = HVec::<u8, 128>::new();
                                 let _ = v.extend_from_slice(PROTO_VER_JSON);
                                 let r = ver_char.notify(&gatt, &v).await;
-                                ix_log_notify("proto-ver", v.as_slice(), &r);
+                                log_notify_err("proto-ver", &r);
                             }
                         }
                         GattEvent::Other(ev) => {
-                            log::info!("[ble_prov] ix: Gatt::Other — accepting");
                             let _ = ev.accept();
                         }
                         GattEvent::NotAllowed(ev) => {
-                            log::warn!("[ble_prov] ix: Gatt::NotAllowed — accepting");
                             let _ = ev.accept();
                         }
                     },

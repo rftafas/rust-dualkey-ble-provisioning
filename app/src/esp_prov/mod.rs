@@ -18,8 +18,7 @@ pub mod wifi_ap;
 
 pub use bt_hci_adapter::{BtHci08Adapter, BtHci08AdapterError};
 
-/// Compile-time verbose logging for provisioning protocol.
-/// Enable with `--features ble_prov_debug`.
+/// Extra provisioning logs in sec1 / protocomm / HCI (`--features ble_prov_debug`).
 pub const BLE_PROV_DEBUG: bool = cfg!(feature = "ble_prov_debug");
 
 /// Wraps an RNG that implements `rand_core` 0.9 (e.g. `esp_hal::rng::Rng`) to implement
