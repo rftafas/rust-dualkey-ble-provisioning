@@ -1,11 +1,12 @@
 ---
 description: Where to find product spec and references
-globs: 
+alwaysApply: true
 ---
 
 # Spec and references
 
 - **Product behavior and scope** are defined in `docs/spec/product_spec.md`. When in doubt about goals, topics, or config, read the spec first.
 - **Rust setup and provisioning** live in `docs/rust/` (`env_setup.md`, `PROVISIONING_IMPL.md`).
+- **Rust debug history** (what we tried and what worked): `docs/rust/journal.md`.
 - **Hardware details** (pinout, datasheet): see `docs/spec/product_spec.md` and the C demo [M5DualKey-UserDemo](https://github.com/m5stack/M5DualKey-UserDemo).
 - **Doc index**: `docs/README.md`.

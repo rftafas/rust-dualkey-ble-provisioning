@@ -23,5 +23,6 @@ When you finish implementing an **approved plan** (user asked to execute/impleme
 4. **git add rules:** never suggest `git add -A` or `git add .`; list every path explicitly. Include new untracked paths; modified-only tracked files can use `git add -- <paths>`.
 5. **`scratch/` is gitignored** — forensic notes stay local; only list tracked project paths in `git add`.
 6. Tell the user where the scratch file is; do not run the commit commands.
+7. If the plan touched source targets (`rust/**`, etc.) and involved debugging, also follow `plan-journal.mdc`.
 
 **Exception:** skip scratch commit output when the only change is adding or editing this rule (`plan-commit.mdc`) unless the user asked for a demo.

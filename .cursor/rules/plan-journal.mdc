@@ -1,0 +1,50 @@
+---
+description: After a source-code plan with debugging, append to docs/rust/journal.md
+alwaysApply: true
+---
+
+# Plan completion — implementation journal
+
+When you finish implementing an **approved plan** that modified **source targets**:
+
+- **In scope:** `rust/**` (src, `build.rs`, `Cargo.toml`, `.cargo/config.toml`)
+- **Out of scope:** docs-only, `.cursor/rules/`, `scratch/`, README/workspace-only plans
+- **Zephyr:** skip until that tree is integrated (use `docs/zephyr/journal.md` later)
+
+## When to write
+
+Append to **`docs/rust/journal.md`** only if the plan involved:
+
+- debugging or iterative fixes,
+- failed builds or reverted attempts,
+- a regression (even if later fixed).
+
+Skip if the plan completed cleanly with no blocked issues (e.g. pure layout or doc refactor).
+
+## Entry format
+
+Insert **below the header**, **newest first** (above older entries):
+
+```markdown
+## YYYY-MM-DD — <plan-slug>
+
+**Problem:** …
+
+| Attempt | Result | Notes |
+|---------|--------|-------|
+| … | WORKED / FAILED / REGRESSION | … |
+
+**Outcome:** …
+```
+
+- **WORKED** — fix that solved the problem
+- **FAILED** — tried but problem remained
+- **REGRESSION** — broke something else; note if reverted
+
+## Rules
+
+1. **Do not commit** unless the user explicitly asks.
+2. Tell the user when a journal entry was added (or skipped and why).
+3. Link to `docs/spec/product_spec.md` or `docs/rust/env_setup.md` for generic setup issues; journal is repo-specific attempts only.
+
+**Exception:** skip when only adding or editing Cursor rules unless the user asked for a demo entry.

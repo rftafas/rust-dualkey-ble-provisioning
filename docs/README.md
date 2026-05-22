@@ -14,6 +14,7 @@ Product and implementation docs for the M5 Dual Key (DualKey) firmware.
 |----------|-------------|
 | [rust/env_setup.md](rust/env_setup.md) | Toolchain (espup, espflash), build, flash, troubleshooting |
 | [rust/PROVISIONING_IMPL.md](rust/PROVISIONING_IMPL.md) | protocomm, GATT/SoftAP, code paths in `rust/src/esp_prov/` |
+| [rust/journal.md](rust/journal.md) | Debug history — what we tried and whether it worked |
 
 Kickstart / AI onboarding: [rust/rust-espressif-ai-starter-prompt.md](rust/rust-espressif-ai-starter-prompt.md).
 
