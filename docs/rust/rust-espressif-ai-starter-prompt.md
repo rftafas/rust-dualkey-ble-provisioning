@@ -174,8 +174,6 @@ All paths below are relative to the **workspace location** (wherever that folder
 │   │   └── otherfiles.rs
 │   └── target/
 ├── docs/
-│   ├── README.md
-│   ├── rust-kickstart-with-ai.md # This file (or place at workspace root)
 │   ├── spec/
 │   │   └── product_spec.md       # Shared product behavior
 │   ├── rust/
@@ -291,8 +289,7 @@ Add a section to product_spec.md file, with a generic table like this one below.
 - **Environment setup and troubleshooting**: [docs/rust/env_setup.md](../../docs/rust/env_setup.md)
 - **Product spec (modes, MQTT, BLE HID, provisioning)**: [docs/spec/product_spec.md](../../docs/spec/product_spec.md)
 - **Rust stack definitions**: [docs/rust/rust_definitions.md](../../docs/rust/rust_definitions.md)
-- **Doc index**: [docs/README.md](../../docs/README.md)
 - **Tools and toolchain**: [scratch/README.md](scratch/README.md)  
 - **Repo overview**: [README.md](../../../README.md)
 
-**When starting from scratch:** The files above may not exist yet. Ask the AI to create minimal stubs: `docs/rust/env_setup.md`, `docs/spec/product_spec.md`, `docs/README.md`.
+**When starting from scratch:** The files above may not exist yet. Ask the AI to create minimal stubs: `docs/rust/env_setup.md`, `docs/spec/product_spec.md`.

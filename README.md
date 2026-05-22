@@ -27,24 +27,49 @@ Full behavior, MQTT topics, and LED mapping: [docs/spec/product_spec.md](docs/sp
 
 ## Implementations
 
-| Stack | Path | Build |
-|-------|------|--------|
+| Stack | Path | Docs |
+|-------|------|------|
 | **Rust** (no_std) | [`rust/`](rust/) | [rust/README.md](rust/README.md) |
-| **Zephyr RTOS** | [`zephyr/`](zephyr/) | [docs/zephyr/env_setup.md](docs/zephyr/env_setup.md); West workspace at `C:\Projetos\zephyrprojects` |
+| **Zephyr RTOS** | [`zephyr/`](zephyr/) | [zephyr/README.md](zephyr/README.md) · [env_setup](docs/zephyr/env_setup.md) |
 
 ---
 
 ## Documentation
 
-- Open [`dualkey-provisioning.code-workspace`](dualkey-provisioning.code-workspace) in Cursor/VS Code (rust-analyzer + build tasks)
-- [docs/README.md](docs/README.md) — index
-- [docs/spec/product_spec.md](docs/spec/product_spec.md) — shared product behavior
-- [docs/rust/rust_definitions.md](docs/rust/rust_definitions.md) · [docs/zephyr/zephyr_definitions.md](docs/zephyr/zephyr_definitions.md) — per-stack implementation
+### Product (all stacks)
+
+| Document | Description |
+|----------|-------------|
+| [docs/spec/product_spec.md](docs/spec/product_spec.md) | Shared behavior — gestures, MQTT, provisioning, LEDs, hardware |
+| [docs/rust/rust_definitions.md](docs/rust/rust_definitions.md) | Rust — code paths, topics |
+| [docs/zephyr/zephyr_definitions.md](docs/zephyr/zephyr_definitions.md) | Zephyr — Kconfig, modules, alignment |
+
+### Rust
+
+| Document | Description |
+|----------|-------------|
+| [rust/README.md](rust/README.md) | Build and flash |
+| [docs/rust/env_setup.md](docs/rust/env_setup.md) | Toolchain (espup, espflash), troubleshooting |
+| [docs/rust/PROVISIONING_IMPL.md](docs/rust/PROVISIONING_IMPL.md) | protocomm, GATT/SoftAP in `rust/src/esp_prov/` |
+| [docs/rust/journal.md](docs/rust/journal.md) | Debug history |
+
+AI onboarding: [docs/rust/rust-espressif-ai-starter-prompt.md](docs/rust/rust-espressif-ai-starter-prompt.md).
+
+### Zephyr
+
+| Document | Description |
+|----------|-------------|
+| [zephyr/README.md](zephyr/README.md) | Build, Kconfig, project layout |
+| [docs/zephyr/env_setup.md](docs/zephyr/env_setup.md) | West workspace, `ZEPHYR_BASE`, build, flash |
+| [docs/zephyr/journal.md](docs/zephyr/journal.md) | Debug history — integration and bring-up |
 
 ---
 
 ## Links
 
+- **M5 Chain DualKey:** [docs.m5stack.com](https://docs.m5stack.com/en/chain/Chain_DualKey)
 - **Hardware (C demo):** [M5DualKey-UserDemo](https://github.com/m5stack/M5DualKey-UserDemo)
 - **Rust on ESP:** [The Rust on ESP Book](https://docs.espressif.com/projects/rust/book/)
+- **Zephyr Getting Started:** [docs.zephyrproject.org](https://docs.zephyrproject.org/latest/develop/getting_started/index.html)
 - **ESP BLE Provisioning app:** [Android](https://play.google.com/store/apps/details?id=com.espressif.provble) · [iOS](https://apps.apple.com/us/app/esp-ble-provisioning/id1473590141)
+- **Home Assistant:** [MQTT Binary Sensor](https://www.home-assistant.io/integrations/binary_sensor.mqtt/) · [MQTT trigger](https://www.home-assistant.io/docs/automation/trigger/#mqtt-trigger)

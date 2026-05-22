@@ -2,13 +2,7 @@
 
 `no_std` Rust application for the M5 Dual Key (ESP32-S3). Build and flash from this directory.
 
-**Product behavior** (gestures, MQTT, provisioning, BLE HID): [docs/spec/product_spec.md](../docs/spec/product_spec.md), [rust_definitions.md](../docs/rust/rust_definitions.md), and [root README](../README.md).
-
----
-
-## Prerequisites
-
-Install the Espressif Rust toolchain (`espup`), `espflash`, and the `esp` toolchain. Full checklist: [docs/rust/env_setup.md](../docs/rust/env_setup.md).
+Toolchain install and troubleshooting: [docs/rust/env_setup.md](../docs/rust/env_setup.md).
 
 ---
 
@@ -34,8 +28,6 @@ cargo run
 $env:ESP_LOG = "debug"
 ```
 
-**IDE** — open [`dualkey-provisioning.code-workspace`](../dualkey-provisioning.code-workspace) in Cursor/VS Code for rust-analyzer and the default build task (`Ctrl+Shift+B` → `cargo build` in this folder).
-
 ---
 
 ## Project layout
@@ -58,5 +50,5 @@ On push/PR to `main` / `master`, GitHub Actions builds this crate (release + dev
 
 ## Further reading
 
-- [docs/rust/env_setup.md](../docs/rust/env_setup.md) — toolchain install, troubleshooting
 - [docs/rust/PROVISIONING_IMPL.md](../docs/rust/PROVISIONING_IMPL.md) — protocomm / GATT / SoftAP code paths
+- [docs/rust/rust_definitions.md](../docs/rust/rust_definitions.md) — code paths, MQTT topics, Kconfig-style flags

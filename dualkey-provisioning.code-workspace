@@ -45,15 +45,15 @@
                 "type": "shell",
                 "command": "west update",
                 "options": {
-                    "cwd": "${env:ZEPHYRPROJECTS}"
+                    "cwd": "${workspaceFolder:Zephyr workspace}"
                 }
             },
             {
                 "label": "zephyr: build",
                 "type": "shell",
-                "command": "west build -b esp32s3_devkitc/esp32s3/procpu -p always ${workspaceFolder:DualKey}/zephyr",
+                "command": "west build -b esp32s3_devkitc/esp32s3/procpu -p always",
                 "options": {
-                    "cwd": "${env:ZEPHYRPROJECTS}"
+                    "cwd": "${workspaceFolder:DualKey}/zephyr"
                 },
                 "group": "build"
             }

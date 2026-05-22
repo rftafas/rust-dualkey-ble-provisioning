@@ -61,7 +61,7 @@ Severity follows **audience**: **ERR** = hard failures; **WRN** = field attentio
 
 ## Build and environment
 
-See [env_setup.md](env_setup.md) for West workspace, junction, build, and flash.
+See [env_setup.md](env_setup.md) for West workspace, `ZEPHYR_BASE`, build, and flash.
 
 Board: **`esp32s3_devkitc/esp32s3/procpu`** with [`zephyr/app.overlay`](../../zephyr/app.overlay) for M5 Dual Key pins.
 

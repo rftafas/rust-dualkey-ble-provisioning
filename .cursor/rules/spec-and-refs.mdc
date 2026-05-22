@@ -13,4 +13,3 @@ alwaysApply: true
 - **Zephyr setup and build** — `docs/zephyr/env_setup.md`
 - **Debug journals** — `docs/rust/journal.md`, `docs/zephyr/journal.md`
 - **Hardware pinout** — `docs/spec/product_spec.md` and [M5DualKey-UserDemo](https://github.com/m5stack/M5DualKey-UserDemo)
-- **Doc index** — `docs/README.md`
