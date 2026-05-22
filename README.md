@@ -30,7 +30,7 @@ Full behavior, MQTT topics, and LED mapping: [docs/spec/product_spec.md](docs/sp
 | Stack | Path | Build |
 |-------|------|--------|
 | **Rust** (no_std) | [`rust/`](rust/) | [rust/README.md](rust/README.md) |
-| **Zephyr RTOS** | `zephyr/` on `main` (prep: [docs/zephyr/env_setup.md](docs/zephyr/env_setup.md)) | West workspace at `C:\Projetos\zephyrprojects` |
+| **Zephyr RTOS** | [`zephyr/`](zephyr/) | [docs/zephyr/env_setup.md](docs/zephyr/env_setup.md); West workspace at `C:\Projetos\zephyrprojects` |
 
 ---
 

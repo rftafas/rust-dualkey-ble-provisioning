@@ -2,7 +2,7 @@
 
 Use this as a checklist on Windows (PowerShell). Product behavior: [product spec](../spec/product_spec.md).
 
-The **West topdir** is a separate tree on disk (`C:\Projetos\zephyrprojects`), not inside this repo. On branch **zep-jabuticaba** the Zephyr app sources (`zephyr/`) are not in the monorepo yet; workspace and env prep can still be done before merge from `main`.
+The **West topdir** is a separate tree on disk (`C:\Projetos\zephyrprojects`), not inside this repo. The Zephyr app lives in [`zephyr/`](../../zephyr/) in this monorepo; link it under the West topdir via junction or clone for builds.
 
 ---
 
@@ -41,7 +41,7 @@ C:\Projetos\zephyrprojects\          ← ZEPHYRPROJECTS (contains .west/)
 ├── modules\
 ├── zephyr-sdk-0.17.0\             ← ZEPHYR_SDK_INSTALL_DIR
 └── dualkey-provisioning\          ← junction or clone (sibling of zephyr/)
-    └── zephyr\                    ← app (after merge from main)
+    └── zephyr\                    ← app (monorepo zephyr/ via junction)
 ```
 
 Open the repo via [`dualkey-provisioning.code-workspace`](../../dualkey-provisioning.code-workspace) for both **DualKey** (monorepo) and **Zephyr workspace** roots.
@@ -125,7 +125,7 @@ Expect `west topdir` → `C:/Projetos/zephyrprojects` and `west list` driven by 
 
 ---
 
-## 7. Build and flash (when `zephyr/` exists on branch)
+## 7. Build and flash
 
 From the app directory inside the junction:
 
@@ -138,4 +138,4 @@ west flash
 
 Or use IDE tasks **zephyr: west update** / **zephyr: build** in the workspace file.
 
-Implementation journal (after integration): will live under `docs/zephyr/journal.md` (merged from app tree later).
+Implementation journal: [`zephyr/references/journal.md`](../../zephyr/references/journal.md).

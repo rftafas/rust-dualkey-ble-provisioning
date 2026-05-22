@@ -18,13 +18,13 @@ Product and implementation docs for the M5 Dual Key (DualKey) firmware.
 
 Kickstart / AI onboarding: [rust/rust-espressif-ai-starter-prompt.md](rust/rust-espressif-ai-starter-prompt.md).
 
-## Zephyr (`zephyr/` on `main`; workspace prep on this branch)
+## Zephyr (`zephyr/`)
 
 | Document | Description |
 |----------|-------------|
 | [zephyr/env_setup.md](zephyr/env_setup.md) | `ZEPHYRPROJECTS`, West classic layout, manifest migration, IDE multi-root |
 
-Implementation journal: `docs/zephyr/journal.md` — added when the app tree is integrated from `main`.
+Implementation journal: [`zephyr/references/journal.md`](../zephyr/references/journal.md) in the app tree.
 
 ## Repository
 
