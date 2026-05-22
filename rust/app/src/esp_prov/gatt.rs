@@ -1,5 +1,5 @@
 //! GATT server for BLE provisioning: Espressif provisioning service and characteristics.
-//! See references/spec/BLE_PROV_UUID_REF.md.
+//! See docs/rust/PROVISIONING_IMPL.md (GATT / protocomm).
 //!
 //! Each characteristic has a User Description descriptor (0x2901) with the endpoint name so the
 //! ESP BLE Provisioning app can identify endpoints (see BLE_PROV_ESP_IDF_EXAMPLE.md).

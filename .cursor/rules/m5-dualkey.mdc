@@ -1,11 +1,11 @@
 ---
 description: M5 Dual Key hardware and MQTT behavior
-globs: app/**/*
+globs: rust/app/**/*
 ---
 
 # M5 Dual Key hardware
 
 - **Device**: M5 Dual Key (SKU C147), ESP32-S3FN8, two mechanical push buttons, two RGB LEDs.
 - **Buttons**: Push buttons (momentary), not switches. One MQTT message per press.
-- **Pinout and behavior**: Check `references/` and the C demo [M5DualKey-UserDemo](https://github.com/m5stack/M5DualKey-UserDemo) for GPIO pins and wiring.
+- **Pinout and behavior**: Check `docs/spec/product_spec.md` and the C demo [M5DualKey-UserDemo](https://github.com/m5stack/M5DualKey-UserDemo) for GPIO pins and wiring.
 - **Firmware goal**: On button press, publish an MQTT message (topic and payload defined in the product spec).

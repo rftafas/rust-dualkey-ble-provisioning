@@ -27,7 +27,7 @@ This document describes the **workflow** to get a working no_std Rust firmware o
 - **Workflow:**
   1. Create a new folder for the project.
   2. Add a VS Code/Cursor workspace file (e.g. `my-project.code-workspace`) that includes the app folder or the project root, so the IDE uses that folder as the workspace.
-  3. Put this kickstart document in the workspace folder (e.g. at the root as `rust-kickstart-with-ai.md` or in `references/`).
+  3. Put this kickstart document in the workspace folder (e.g. `rust/app/rust-espressif-ai-starter-prompt.md` or `docs/rust/`).
   4. Open the workspace and ask the AI: *"Follow the rust-kickstart-with-ai.md to scaffold and set up this ESP32 Rust project."*
 - **Paths:** All paths in this doc are relative to the **workspace location** (the folder opened as the workspace), wherever it is.
 
@@ -173,7 +173,7 @@ All paths below are relative to the **workspace location** (wherever that folder
 │   │   ├── pins.rs
 │   │   └── otherfiles.rs
 │   └── target/
-├── references/
+├── docs/
 │   ├── README.md
 │   ├── rust-kickstart-with-ai.md # This file (or place at workspace root)
 │   └── spec/
@@ -186,7 +186,7 @@ All paths below are relative to the **workspace location** (wherever that folder
 
 - **&lt;project&gt;.code-workspace** — Add a Cursor/VS Code workspace file that includes the app folder (or the root) so the IDE and AI use the workspace location as the project root.
 - **app/** is the Cargo project (esp-generate output + our changes).  
-- **references/** holds product spec, environment setup, and this kickstart guide.  
+- **docs/** holds product spec (`docs/spec/`), Rust setup (`docs/rust/`), and this kickstart guide.  
 - **scratch/** describes required tools; no ESP-IDF or toolchain is vendored.
 
 ---
@@ -231,17 +231,17 @@ espup install
 | **app/Cargo.toml** | From esp-generate; add only what the target needs (e.g. app descriptor crate, WiFi/BLE crates per user’s app description). |
 | **app/src/main.rs** | `no_std`/`no_main`, `esp_app_desc!()`, heap init, GPIO, RMT+WS2812, esp_rtos + esp_radio init, main loop and provisioning gate. |
 | **app/src/pins.rs** | GPIO constants. |
-| **references/spec/ENV_SETUP.md** | Toolchain install, verify, build/flash, troubleshooting. |
-| **references/spec/PRODUCT_SPEC.md** | Product behavior, provisioning, MQTT, BLE HID, hardware. |
+| **docs/rust/env_setup.md** | Toolchain install, verify, build/flash, troubleshooting. |
+| **docs/spec/product_spec.md** | Product behavior, provisioning, MQTT, BLE HID, hardware. |
 
 ---
 
 ## Build, flash, and monitor
 
-From the **app** directory:
+From **`rust/app`**:
 
 ```
-cd app
+cd rust/app
 cargo build
 cargo run
 ```
@@ -281,10 +281,10 @@ Add a section to product_spec.md file, with a generic table like this one below.
 
 ## References
 
-- **Environment setup and troubleshooting**: [references/spec/ENV_SETUP.md](references/spec/ENV_SETUP.md)  
-- **Product spec (modes, MQTT, BLE HID, provisioning)**: [references/spec/product_spec.md](references/spec/product_spec.md)  
-- **References index**: [references/README.md](references/README.md)  
+- **Environment setup and troubleshooting**: [docs/rust/env_setup.md](../../docs/rust/env_setup.md)
+- **Product spec (modes, MQTT, BLE HID, provisioning)**: [docs/spec/product_spec.md](../../docs/spec/product_spec.md)
+- **Doc index**: [docs/README.md](../../docs/README.md)
 - **Tools and toolchain**: [scratch/README.md](scratch/README.md)  
-- **Repo overview**: [README.md](README.md)
+- **Repo overview**: [README.md](../../../README.md)
 
-**When starting from scratch:** The files above may not exist yet. Ask the AI to create minimal stubs: `references/spec/env_setup.md` (toolchain install, build/flash from this doc), `references/spec/product_spec.md` (placeholder sections for hardware, behavior, provisioning), `references/README.md`.
+**When starting from scratch:** The files above may not exist yet. Ask the AI to create minimal stubs: `docs/rust/env_setup.md`, `docs/spec/product_spec.md`, `docs/README.md`.

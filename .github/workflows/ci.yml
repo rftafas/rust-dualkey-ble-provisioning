@@ -27,11 +27,11 @@ jobs:
 
       - name: Build (release)
         run: cargo build --release
-        working-directory: app
+        working-directory: rust/app
 
       - name: Build (dev)
         run: cargo build
-        working-directory: app
+        working-directory: rust/app
 
   fmt:
     name: Check format
@@ -42,4 +42,4 @@ jobs:
         with:
           components: rustfmt
       - name: Check formatting
-        run: cargo fmt --manifest-path app/Cargo.toml --all -- --check
+        run: cargo fmt --manifest-path rust/app/Cargo.toml --all -- --check
