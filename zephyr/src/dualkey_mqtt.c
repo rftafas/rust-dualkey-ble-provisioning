@@ -1,0 +1,415 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "dualkey_mqtt.h"
+
+#include "app_hooks.h"
+#include "mqtt_settings.h"
+
+#include <errno.h>
+#include <string.h>
+
+#include <zephyr/autoconf.h>
+#include <zephyr/kernel.h>
+#include <zephyr/logging/log.h>
+#include <zephyr/net/mqtt.h>
+#include <zephyr/net/net_if.h>
+#include <zephyr/net/net_ip.h>
+#include <zephyr/posix/netdb.h>
+#include <zephyr/posix/poll.h>
+#include <zephyr/posix/sys/socket.h>
+#include <zephyr/random/random.h>
+#include <zephyr/sys/util.h>
+
+LOG_MODULE_REGISTER(dualkey_mqtt, CONFIG_LOG_DEFAULT_LEVEL);
+
+#define TOPIC_BTN0 "dualkey/button/0/action"
+#define TOPIC_BTN1 "dualkey/button/1/action"
+#define TOPIC_LED0 "dualkey/led/0/state"
+#define TOPIC_LED1 "dualkey/led/1/state"
+
+enum pub_kind {
+	PUB_KIND_PRESS = 0,
+	PUB_KIND_LED = 1,
+};
+
+struct pub_msg {
+	uint8_t kind;
+	uint8_t key;
+	uint8_t led_on;
+	uint8_t pad;
+};
+
+static uint8_t s_rx[CONFIG_DUALKEY_MQTT_RX_TX_BUF];
+static uint8_t s_tx[CONFIG_DUALKEY_MQTT_RX_TX_BUF];
+
+static struct mqtt_client s_client;
+static struct sockaddr_storage s_broker;
+static struct pollfd s_pfd[1];
+static int s_nfds;
+
+static uint8_t s_user_utf8[CONFIG_DUALKEY_MQTT_USER_MAX];
+static uint8_t s_pass_utf8[CONFIG_DUALKEY_MQTT_PASS_MAX];
+static uint8_t s_client_id_utf8[CONFIG_DUALKEY_MQTT_CLIENT_ID_MAX];
+static struct mqtt_utf8 s_user_name_obj;
+static struct mqtt_utf8 s_password_obj;
+
+static volatile bool s_connected;
+
+static K_THREAD_STACK_DEFINE(s_mqtt_stack, CONFIG_DUALKEY_MQTT_THREAD_STACK_SIZE);
+static struct k_thread s_mqtt_thread;
+
+K_MSGQ_DEFINE(s_pubq, sizeof(struct pub_msg), CONFIG_DUALKEY_MQTT_PUB_QUEUE_DEPTH, 4);
+
+static const char *topic_for_button(uint8_t k)
+{
+	return (k == 0U) ? TOPIC_BTN0 : TOPIC_BTN1;
+}
+
+static const char *topic_for_led(uint8_t k)
+{
+	return (k == 0U) ? TOPIC_LED0 : TOPIC_LED1;
+}
+
+static bool sta_has_ipv4(void)
+{
+	struct net_if *sta = net_if_get_wifi_sta();
+
+	if (sta == NULL) {
+		return false;
+	}
+	return net_if_ipv4_get_global_addr(sta, NET_ADDR_PREFERRED) != NULL;
+}
+
+static void prepare_fds(struct mqtt_client *client)
+{
+	if (client->transport.type == MQTT_TRANSPORT_NON_SECURE) {
+		s_pfd[0].fd = client->transport.tcp.sock;
+		s_pfd[0].events = POLLIN;
+		s_nfds = 1;
+	} else {
+		s_nfds = 0;
+	}
+}
+
+static void clear_fds(void)
+{
+	s_nfds = 0;
+}
+
+static int wait_poll(int timeout_ms)
+{
+	if (s_nfds <= 0) {
+		return 0;
+	}
+	return poll(s_pfd, s_nfds, timeout_ms);
+}
+
+static void mqtt_evt(struct mqtt_client *const client, const struct mqtt_evt *evt)
+{
+	ARG_UNUSED(client);
+
+	switch (evt->type) {
+	case MQTT_EVT_CONNACK:
+		if (evt->result != 0) {
+			LOG_ERR("MQTT CONNACK err %d", evt->result);
+			s_connected = false;
+			break;
+		}
+		s_connected = true;
+		LOG_INF("MQTT connected");
+		break;
+	case MQTT_EVT_DISCONNECT:
+		LOG_INF("MQTT disconnected (result=%d)", evt->result);
+		s_connected = false;
+		clear_fds();
+		break;
+	default:
+		break;
+	}
+}
+
+static int broker_resolve(struct dualkey_mqtt_config *cfg, struct sockaddr_storage *out)
+{
+	char portstr[8];
+	struct addrinfo hints = { 0 };
+	struct addrinfo *res = NULL;
+	int gai;
+	struct sockaddr_in *out4 = (struct sockaddr_in *)out;
+
+	snprintk(portstr, sizeof(portstr), "%u", (unsigned int)cfg->port);
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_STREAM;
+
+	gai = getaddrinfo(cfg->host, portstr, &hints, &res);
+	if (gai != 0 || res == NULL) {
+		LOG_ERR("getaddrinfo(%s): %d", cfg->host, gai);
+		return -ENOENT;
+	}
+
+	memset(out, 0, sizeof(*out));
+	out4->sin_family = AF_INET;
+	out4->sin_addr.s_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr.s_addr;
+	out4->sin_port = ((struct sockaddr_in *)res->ai_addr)->sin_port;
+	freeaddrinfo(res);
+	return 0;
+}
+
+static void apply_client_credentials(struct mqtt_client *client, struct dualkey_mqtt_config *cfg)
+{
+	memset(s_user_utf8, 0, sizeof(s_user_utf8));
+	memset(s_pass_utf8, 0, sizeof(s_pass_utf8));
+	memset(s_client_id_utf8, 0, sizeof(s_client_id_utf8));
+
+	if (cfg->client_id[0] != '\0') {
+		size_t n = strnlen(cfg->client_id, sizeof(cfg->client_id));
+
+		memcpy(s_client_id_utf8, cfg->client_id, n);
+		client->client_id.utf8 = s_client_id_utf8;
+		client->client_id.size = n;
+	} else {
+		static const char def[] = "dualkey";
+
+		memcpy(s_client_id_utf8, def, sizeof(def) - 1U);
+		client->client_id.utf8 = s_client_id_utf8;
+		client->client_id.size = sizeof(def) - 1U;
+	}
+
+	if (cfg->user[0] != '\0') {
+		size_t n = strnlen(cfg->user, sizeof(cfg->user));
+
+		memcpy(s_user_utf8, cfg->user, n);
+		s_user_name_obj.utf8 = s_user_utf8;
+		s_user_name_obj.size = n;
+		client->user_name = &s_user_name_obj;
+	} else {
+		client->user_name = NULL;
+	}
+
+	if (cfg->pass[0] != '\0') {
+		if (cfg->user[0] == '\0') {
+			LOG_WRN("MQTT password set without username — omitting auth");
+			client->password = NULL;
+		} else {
+			size_t n = strnlen(cfg->pass, sizeof(cfg->pass));
+
+			memcpy(s_pass_utf8, cfg->pass, n);
+			s_password_obj.utf8 = s_pass_utf8;
+			s_password_obj.size = n;
+			client->password = &s_password_obj;
+		}
+	} else {
+		client->password = NULL;
+	}
+}
+
+static int mqtt_do_publish(struct mqtt_client *client, const char *topic, const char *payload,
+			   bool retain)
+{
+	struct mqtt_publish_param param = { 0 };
+
+	param.message.topic.topic.utf8 = (uint8_t *)topic;
+	param.message.topic.topic.size = strlen(topic);
+	param.message.topic.qos = MQTT_QOS_0_AT_MOST_ONCE;
+	param.message.payload.data = (uint8_t *)payload;
+	param.message.payload.len = strlen(payload);
+	param.message_id = sys_rand16_get();
+	param.dup_flag = 0U;
+	param.retain_flag = retain ? 1U : 0U;
+
+	return mqtt_publish(client, &param);
+}
+
+static int connect_broker(void)
+{
+	struct dualkey_mqtt_config cfg;
+	int err;
+
+	dualkey_mqtt_settings_get(&cfg);
+
+	if (cfg.tls) {
+		LOG_WRN("MQTT TLS enabled in NVS but not implemented; clear tls or use port 1883");
+		return -ENOTSUP;
+	}
+
+	err = broker_resolve(&cfg, &s_broker);
+	if (err != 0) {
+		return err;
+	}
+
+	mqtt_client_init(&s_client);
+	s_client.evt_cb = mqtt_evt;
+	s_client.broker = &s_broker;
+	s_client.protocol_version = MQTT_VERSION_3_1_1;
+	s_client.rx_buf = s_rx;
+	s_client.rx_buf_size = sizeof(s_rx);
+	s_client.tx_buf = s_tx;
+	s_client.tx_buf_size = sizeof(s_tx);
+	s_client.transport.type = MQTT_TRANSPORT_NON_SECURE;
+
+	apply_client_credentials(&s_client, &cfg);
+
+	s_connected = false;
+
+	err = mqtt_connect(&s_client);
+	if (err != 0) {
+		LOG_WRN("mqtt_connect: %d", err);
+		return err;
+	}
+
+	prepare_fds(&s_client);
+
+	for (int w = 0; w < 100 && !s_connected; w++) {
+		if (wait_poll(50) > 0) {
+			err = mqtt_input(&s_client);
+			if (err != 0 && err != -EAGAIN) {
+				LOG_WRN("mqtt_input: %d", err);
+			}
+		} else {
+			(void)mqtt_input(&s_client);
+		}
+	}
+
+	if (!s_connected) {
+		LOG_WRN("MQTT CONNACK timeout");
+		(void)mqtt_abort(&s_client);
+		clear_fds();
+		return -ETIMEDOUT;
+	}
+
+	return 0;
+}
+
+static void disconnect_broker(void)
+{
+	if (s_connected || s_client.transport.tcp.sock >= 0) {
+		(void)mqtt_abort(&s_client);
+	}
+	s_connected = false;
+	clear_fds();
+}
+
+static void drain_pub_queue(void)
+{
+	struct pub_msg m;
+
+	while (k_msgq_get(&s_pubq, &m, K_NO_WAIT) == 0) {
+		if (!s_connected) {
+			continue;
+		}
+		if (m.kind == PUB_KIND_PRESS) {
+			(void)mqtt_do_publish(&s_client, topic_for_button(m.key), "PRESS", false);
+		} else {
+			(void)mqtt_do_publish(&s_client, topic_for_led(m.key), m.led_on ? "ON" : "OFF",
+					      true);
+		}
+		(void)wait_poll(0);
+		(void)mqtt_input(&s_client);
+	}
+}
+
+static void mqtt_thread(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	while (true) {
+		if (!sta_has_ipv4() || !dualkey_mqtt_settings_configured()) {
+			if (s_connected) {
+				disconnect_broker();
+			}
+			k_sleep(K_MSEC(500));
+			continue;
+		}
+
+		struct dualkey_mqtt_config cfg_tls;
+
+		dualkey_mqtt_settings_get(&cfg_tls);
+		if (cfg_tls.tls) {
+			k_sleep(K_SECONDS(2));
+			continue;
+		}
+
+		if (!s_connected) {
+			if (connect_broker() != 0) {
+				k_sleep(K_SECONDS(2));
+				continue;
+			}
+		}
+
+		drain_pub_queue();
+
+		if (wait_poll(200) > 0) {
+			int rc = mqtt_input(&s_client);
+
+			if (rc != 0 && rc != -EAGAIN) {
+				LOG_WRN("mqtt_input %d", rc);
+			}
+		}
+
+		int ml = mqtt_live(&s_client);
+
+		if (ml != 0 && ml != -EAGAIN) {
+			LOG_WRN("mqtt_live %d", ml);
+		}
+
+		if (!sta_has_ipv4()) {
+			disconnect_broker();
+		}
+	}
+}
+
+void dualkey_mqtt_init(void)
+{
+	k_thread_create(&s_mqtt_thread, s_mqtt_stack, K_THREAD_STACK_SIZEOF(s_mqtt_stack),
+			mqtt_thread, NULL, NULL, NULL, K_PRIO_PREEMPT(8), 0, K_NO_WAIT);
+	k_thread_name_set(&s_mqtt_thread, "dualkey-mqtt");
+}
+
+static bool may_publish(void)
+{
+	if (app_provisioning_is_busy()) {
+		return false;
+	}
+	if (!sta_has_ipv4() || !dualkey_mqtt_settings_configured()) {
+		return false;
+	}
+	return true;
+}
+
+void dualkey_mqtt_publish_press(uint8_t key_idx)
+{
+	struct pub_msg m = { .kind = PUB_KIND_PRESS, .key = key_idx, .led_on = 0, .pad = 0 };
+
+	if (key_idx > 1U) {
+		return;
+	}
+	if (!may_publish()) {
+		return;
+	}
+	if (k_msgq_put(&s_pubq, &m, K_NO_WAIT) != 0) {
+		/* drop */
+	}
+}
+
+void dualkey_mqtt_publish_led(uint8_t key_idx, bool on)
+{
+	struct pub_msg m = {
+		.kind = PUB_KIND_LED,
+		.key = key_idx,
+		.led_on = on ? 1U : 0U,
+		.pad = 0,
+	};
+
+	if (key_idx > 1U) {
+		return;
+	}
+	if (!may_publish()) {
+		return;
+	}
+	if (k_msgq_put(&s_pubq, &m, K_NO_WAIT) != 0) {
+		/* drop */
+	}
+}

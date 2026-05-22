@@ -1,0 +1,95 @@
+diff --git a/subsys/net/lib/dhcpv4/Kconfig b/subsys/net/lib/dhcpv4/Kconfig
+index e78dca260d7..a7d991e4e53 100644
+--- a/subsys/net/lib/dhcpv4/Kconfig
++++ b/subsys/net/lib/dhcpv4/Kconfig
+@@ -228,4 +228,13 @@ config NET_DHCPV4_SERVER_OPTION_ROUTER
+ 	  disabled so that the client does not try to forward traffic to our
+ 	  device.
+ 
++config NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL_URI
++	string "Captive portal URI (RFC 8910 DHCP option 114)"
++	default ""
++	help
++	  If non-empty, the DHCPv4 server includes option 114 (Captive-Portal) in
++	  Offer and Acknowledgment messages. Clients (e.g. Android) may use this
++	  URI for HTTP connectivity checks on isolated networks (SoftAP provisioning).
++	  Example: http://192.168.4.1/generate_204
++
+ endif # NET_DHCPV4_SERVER
+diff --git a/subsys/net/lib/dhcpv4/dhcpv4_internal.h b/subsys/net/lib/dhcpv4/dhcpv4_internal.h
+index e6aa02d9875..8e0b1e63518 100644
+--- a/subsys/net/lib/dhcpv4/dhcpv4_internal.h
++++ b/subsys/net/lib/dhcpv4/dhcpv4_internal.h
+@@ -70,6 +70,8 @@ struct dhcp_msg {
+ #define DHCPV4_OPTIONS_REBINDING	59
+ #define DHCPV4_OPTIONS_VENDOR_CLASS_ID	60
+ #define DHCPV4_OPTIONS_CLIENT_ID	61
++/* RFC 8910: Captive-Portal Identity (URI for connectivity / portal checks). */
++#define DHCPV4_OPTIONS_CAPTIVE_PORTAL_URI 114
+ #define DHCPV4_OPTIONS_END		255
+ 
+ /* Useful size macros */
+diff --git a/subsys/net/lib/dhcpv4/dhcpv4_server.c b/subsys/net/lib/dhcpv4/dhcpv4_server.c
+index 8c14cf00f4c..8b1da3d5fc4 100644
+--- a/subsys/net/lib/dhcpv4/dhcpv4_server.c
++++ b/subsys/net/lib/dhcpv4/dhcpv4_server.c
+@@ -8,6 +8,8 @@
+  * SPDX-License-Identifier: Apache-2.0
+  */
+ 
++#include <string.h>
++
+ #include <zephyr/kernel.h>
+ #include <zephyr/logging/log.h>
+ #include <zephyr/net/net_ip.h>
+@@ -440,6 +442,34 @@ static uint8_t *dhcpv4_encode_dns_server_option(uint8_t *buf, size_t *buflen)
+ 	return buf + DHCPV4_OPTIONS_DNS_SERVER_SIZE;
+ }
+ 
++/* RFC 8910: option 114, variable-length URI (max 255 octets in one option). */
++static uint8_t *dhcpv4_encode_captive_portal_uri_option(uint8_t *buf, size_t *buflen)
++{
++	const char *uri = CONFIG_NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL_URI;
++	size_t uri_len = strlen(uri);
++
++	if (uri_len == 0U) {
++		return buf;
++	}
++
++	if (uri_len > 255U) {
++		LOG_ERR("Captive portal URI length %zu exceeds 255", uri_len);
++		return NULL;
++	}
++
++	if (*buflen < 2U + uri_len) {
++		return NULL;
++	}
++
++	buf[0] = DHCPV4_OPTIONS_CAPTIVE_PORTAL_URI;
++	buf[1] = (uint8_t)uri_len;
++	memcpy(&buf[2], uri, uri_len);
++
++	*buflen -= 2U + uri_len;
++
++	return buf + 2U + uri_len;
++}
++
+ static uint8_t *dhcpv4_encode_end_option(uint8_t *buf, size_t *buflen)
+ {
+ 	if (buf == NULL || *buflen < 1) {
+@@ -652,6 +682,7 @@ static int dhcpv4_send_offer(struct dhcpv4_server_ctx *ctx, struct dhcp_msg *msg
+ 	buf = dhcpv4_encode_server_id_option(buf, &buflen, &ctx->server_addr);
+ 	buf = dhcpv4_encode_client_id_option(buf, &buflen, client_id);
+ 	buf = dhcpv4_encode_requested_params(buf, &buflen, ctx, params);
++	buf = dhcpv4_encode_captive_portal_uri_option(buf, &buflen);
+ 	buf = dhcpv4_encode_end_option(buf, &buflen);
+ 
+ 	if (buf == NULL) {
+@@ -697,6 +728,7 @@ static int dhcpv4_send_ack(struct dhcpv4_server_ctx *ctx, struct dhcp_msg *msg,
+ 		buf = dhcpv4_encode_client_id_option(buf, &buflen, client_id);
+ 	}
+ 	buf = dhcpv4_encode_requested_params(buf, &buflen, ctx, params);
++	buf = dhcpv4_encode_captive_portal_uri_option(buf, &buflen);
+ 	buf = dhcpv4_encode_end_option(buf, &buflen);
+ 
+ 	if (buf == NULL) {

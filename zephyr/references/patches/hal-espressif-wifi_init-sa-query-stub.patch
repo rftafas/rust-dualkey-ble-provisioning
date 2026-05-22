@@ -1,0 +1,48 @@
+diff --git a/zephyr/port/wifi/wifi_init.c b/zephyr/port/wifi/wifi_init.c
+index 2a9cae3a2a..d3a230d50f 100644
+--- a/zephyr/port/wifi/wifi_init.c
++++ b/zephyr/port/wifi/wifi_init.c
+@@ -353,18 +353,6 @@ void net80211_softap_funcs_init(void)
+     /* Do not remove, stub to overwrite weak link in Wi-Fi Lib */
+ }
+ 
+-bool ieee80211_ap_try_sa_query(void *p)
+-{
+-    /* Do not remove, stub to overwrite weak link in Wi-Fi Lib */
+-    return false;
+-}
+-
+-bool ieee80211_ap_sa_query_timeout(void *p)
+-{
+-    /* Do not remove, stub to overwrite weak link in Wi-Fi Lib */
+-    return false;
+-}
+-
+ int add_mic_ie_bip(void *p)
+ {
+     /* Do not remove, stub to overwrite weak link in Wi-Fi Lib */
+@@ -423,6 +411,24 @@ void * ieee80211_alloc_proberesp(void *p, int arg)
+ 
+ #endif
+ 
++/*
++ * SA Query (802.11w) for SoftAP: when CONFIG_ESP_WIFI_SOFTAP_SUPPORT is set, the block above
++ * is omitted and these symbols would otherwise come only from the Wi-Fi blob. On open SoftAP
++ * + BLE coexistence, ieee80211_ap_sa_query_timeout has been observed to fault (EXCCAUSE 2) in
++ * the wifi thread during first IP traffic. Provisioning AP does not require PMF/SA Query.
++ */
++bool ieee80211_ap_try_sa_query(void *p)
++{
++    (void)p;
++    return false;
++}
++
++bool ieee80211_ap_sa_query_timeout(void *p)
++{
++    (void)p;
++    return false;
++}
++
+ #ifndef CONFIG_ESP_WIFI_NAN_ENABLE
+ 
+ esp_err_t nan_start(void)

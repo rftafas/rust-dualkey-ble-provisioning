@@ -1,0 +1,100 @@
+/*
+ * Application devicetree overlay (Zephyr default: app.overlay).
+ *
+ * DualKey hardware map on top of ESP32-S3-DevKitC (procpu).
+ * Example: west build -b esp32s3_devkitc/esp32s3/procpu .
+ *
+ * Pin map (see references/product_spec.md):
+ *   KEY_1: GPIO0, KEY_2: GPIO17, WS2812 DIN: GPIO21 (SPI2 MOSI), WS2812_PWR: SOC GPIO40 (&gpio1 pin 8)
+ *
+ * Console: on-chip USB Serial/JTAG (CDC-ACM on the USB port), not UART0 on GPIO43/44.
+ * UART is not used for application I/O; GPIO17 is the second key (not UART1).
+ */
+
+#include <zephyr/dt-bindings/gpio/gpio.h>
+#include <zephyr/dt-bindings/input/input-event-codes.h>
+#include <zephyr/dt-bindings/led/led.h>
+
+/ {
+	chosen {
+		zephyr,console = &usb_serial;
+		zephyr,shell-uart = &usb_serial;
+	};
+
+	aliases {
+		led-strip = &led_strip;
+		sw0 = &button0;
+		sw1 = &button1;
+	};
+
+	/* Second DT instance for CONFIG_ESP32_WIFI_AP_STA_MODE (STA + SoftAP net_if). */
+	wifi_ap: wifi_ap {
+		compatible = "espressif,esp32-wifi";
+		status = "okay";
+	};
+};
+
+/* Satisfy dtc interrupt_provider: upstream intc omits #address-cells (do not patch Zephyr). */
+&intc {
+	#address-cells = <0>;
+	#size-cells = <0>;
+};
+
+&usb_serial {
+	status = "okay";
+};
+
+/* Enable Espressif WiFi driver (off by default on some boards). */
+&wifi {
+	status = "okay";
+};
+
+&button0 {
+	label = "DualKey key 1";
+};
+
+&{/buttons} {
+	button1: button_1 {
+		gpios = <&gpio0 17 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+		label = "DualKey key 2";
+		zephyr,code = <INPUT_KEY_1>;
+	};
+};
+
+/* SOC GPIO40 is on the gpio1 controller (index 40 - 32 = 8). Pin 40 under &gpio0 is invalid. */
+&gpio1 {
+	ws2812_pwr_en: ws2812_pwr_en {
+		gpio-hog;
+		gpios = <8 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "dualkey-ws2812-pwr";
+	};
+};
+
+&spi2 {
+	line-idle-low;
+	pinctrl-0 = <&dualkey_ws2812_spi>;
+	pinctrl-names = "default";
+
+	led_strip: ws2812@0 {
+		compatible = "worldsemi,ws2812-spi";
+		reg = <0>;
+		spi-max-frequency = <6400000>;
+		chain-length = <2>;
+		spi-cpha;
+		spi-one-frame = <0xf0>;
+		spi-zero-frame = <0xc0>;
+		color-mapping = <LED_COLOR_ID_GREEN
+				 LED_COLOR_ID_RED
+				 LED_COLOR_ID_BLUE>;
+	};
+};
+
+&pinctrl {
+	dualkey_ws2812_spi: dualkey_ws2812_spi {
+		group1 {
+			pinmux = <SPIM2_MOSI_GPIO21>;
+			output-low;
+		};
+	};
+};

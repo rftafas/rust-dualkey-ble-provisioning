@@ -1,0 +1,26 @@
+---
+description: Zephyr RTOS coding style and upstream contribution hygiene (checkpatch, docs).
+alwaysApply: true
+---
+
+# Zephyr coding standards (reference)
+
+When writing or reviewing code intended to match **Zephyr** (including patches later submitted upstream), follow the official process and style — do not invent local conventions for OS code.
+
+## Authoritative docs
+
+- [Contributing — index](https://docs.zephyrproject.org/latest/contribute/index.html): workflow, reviews, release process.
+- Coding and style expectations are linked from that section (C style, naming, logging, etc.); use the **current** Zephyr version’s docs for your checkout.
+
+## Before an upstream PR (Zephyr tree)
+
+- Run **`scripts/checkpatch.pl`** from the Zephyr repository on the patch (or **`west compliance`** where applicable for the tree version you use).
+- Match patterns in the same subsystem (e.g. net: same `LOG_*` levels, buffer handling, Kconfig help style as neighboring options).
+
+## Workspace boundary
+
+- This workspace’s rule **“no Zephyr tree edits without explicit permission”** still applies: do not modify files under **`zephyr/`** unless the user allows it in the same request. Preparing an upstream patch **in chat** or in a branch the user owns is fine; applying it to a shared Zephyr checkout requires permission.
+
+## Application code in this repo
+
+- Prefer clear, maintainable C consistent with Zephyr samples (snake_case, `static` file scope, minimal scope). For product-only files, project conventions in other `.cursor/rules` apply.
