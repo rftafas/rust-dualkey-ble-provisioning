@@ -2,7 +2,55 @@
 
 mainmenu "esp-ble-provisioning"
 
+# =============================================================================
+# Wi-Fi provisioning (Espressif protocomm)
+#
+# Layout in this menu:
+#   1. Transports         - which transports to compile in (BUILD_ASSERT: at least one)
+#   2. Common             - applies to every enabled transport
+#   3. BLE GATT transport - BLE-only knobs
+#   4. SoftAP transport   - SoftAP-only knobs (incl. SoftAP IPv4 sub-menu)
+#   5. Diagnostics        - one choice + derived symbols (do not set the derived ones)
+# =============================================================================
+
 menu "Wi-Fi provisioning (Espressif protocomm)"
+
+#
+# 1. Transports
+#
+comment "Transports (at least one required)"
+
+config ESP_PROV_USE_BLE
+	bool "Provisioning transport: BLE GATT (Espressif protocomm)"
+	default y
+	depends on BT && BT_PERIPHERAL && BT_SMP && BT_SETTINGS && BT_GATT_DYNAMIC_DB
+	help
+	  Build the BLE GATT provisioning transport. Requires the BT host and
+	  runtime GATT register/unregister; sec1 ECDH/AES-CTR is shared with SoftAP.
+	  Default y. Disable for product images that only ship the SoftAP transport.
+	  At least one of ESP_PROV_USE_BLE / ESP_PROV_USE_SOFTAP must be enabled --
+	  enforced by a BUILD_ASSERT in src/esp_prov/esp_prov_internal.h.
+
+config ESP_PROV_USE_SOFTAP
+	bool "Provisioning transport: SoftAP + HTTP/DNS"
+	default y
+	depends on NETWORKING && NET_IPV4 && NET_SOCKETS && NET_TCP && NET_UDP
+	depends on NET_DHCPV4_SERVER && WIFI && NET_L2_WIFI_MGMT && NET_INTERFACE_NAME
+	help
+	  Build the SoftAP + HTTP + UDP-DNS provisioning transport. The Espressif
+	  Wi-Fi driver, the Zephyr DHCPv4 server, sockets, and net interface naming
+	  (for SO_BINDTODEVICE) all need to be enabled in prj.conf.
+	  Default y. Disable for product images that only ship the BLE transport.
+	  At least one of ESP_PROV_USE_BLE / ESP_PROV_USE_SOFTAP must be enabled --
+	  enforced by a BUILD_ASSERT in src/esp_prov/esp_prov_internal.h.
+
+comment "ERROR: enable at least one of ESP_PROV_USE_BLE / ESP_PROV_USE_SOFTAP"
+	depends on !ESP_PROV_USE_BLE && !ESP_PROV_USE_SOFTAP
+
+#
+# 2. Common (both transports)
+#
+comment "Common (both transports)"
 
 config ESP_PROV_SESSION_TIMEOUT_SEC
 	int "Provisioning session timeout (seconds)"
@@ -19,22 +67,6 @@ config ESP_PROV_SESSION_TIMEOUT_SEC
 	  ESP_PROV_BLE_IDLE_AFTER_DISCONNECT_SEC for ending the session when the
 	  central stays away after a link.
 
-config ESP_PROV_BLE_IDLE_AFTER_DISCONNECT_SEC
-	int "BLE: end session if committed central stays disconnected (seconds, 0=off)"
-	default 5
-	range 0 3600
-	help
-	  When a BLE-committed provisioning peer (one that sent at least one protocomm
-	  WRITE) disconnects without reconnecting within this many seconds, call
-	  esp_prov_cancel() so the session ends cleanly (LED off, coordinator notified --
-	  same teardown as user cancel). Five seconds covers one BLE supervision-timeout
-	  retry from the phone after a transient RF glitch while being short enough that
-	  an intentional disconnect (user closed the Espressif app) ends the session
-	  promptly. 0 = no auto-cancel; the session ends only on user cancel or the
-	  wall-clock ESP_PROV_SESSION_TIMEOUT_SEC. Uncommitted disconnects (bare BLE
-	  scan/connect without a protocomm WRITE) are never affected by this setting --
-	  they always re-advertise so the phone can reconnect.
-
 config ESP_PROV_USER_CANCEL_COOLDOWN_MS
 	int "Delay after session ready before button/IRQ cancel is honored (ms)"
 	default 0
@@ -50,17 +82,6 @@ config ESP_PROV_USER_CANCEL_COOLDOWN_MS
 
 	  Wall-clock session timeout still calls esp_prov_cancel() without this gate.
 
-config ESP_PROV_HTTP_CLOSE_AFTER_PROTO_VER
-	bool "Send Connection: close after GET/POST /proto-ver (recommended)"
-	default y
-	help
-	  SoftAP HTTP serves one client at a time (accept → handle → close). If the phone
-	  idles after /proto-ver then opens a second TCP for /prov-session, that SYN waits
-	  in the listen backlog while prov-http blocks on the first socket — timing-dependent
-	  stalls. Sending Connection: close after the proto-ver response forces a clean
-	  reconnect so the next accept() serves /prov-session. Disable only if you must
-	  match a stack that requires keep-alive on one TCP for both steps.
-
 config ESP_PROV_ROUTINE_STACK_SIZE
 	int "Provisioning routine thread stack (SoftAP setup + inner wait)"
 	default 12288
@@ -69,10 +90,52 @@ config ESP_PROV_ROUTINE_STACK_SIZE
 	  Stack for the prov-routine thread that runs esp_prov_routine_run()
 	  (same workload that previously ran on the app provisioning work queue).
 
+#
+# 3. BLE GATT transport
+#
+comment "BLE GATT transport"
+	depends on ESP_PROV_USE_BLE
+
+config ESP_PROV_BLE_IDLE_AFTER_DISCONNECT_SEC
+	int "BLE: end session if committed central stays disconnected (seconds, 0=off)"
+	default 5
+	range 0 3600
+	depends on ESP_PROV_USE_BLE
+	help
+	  When a BLE-committed provisioning peer (one that sent at least one protocomm
+	  WRITE) disconnects without reconnecting within this many seconds, call
+	  esp_prov_cancel() so the session ends cleanly (LED off, coordinator notified --
+	  same teardown as user cancel). Five seconds covers one BLE supervision-timeout
+	  retry from the phone after a transient RF glitch while being short enough that
+	  an intentional disconnect (user closed the Espressif app) ends the session
+	  promptly. 0 = no auto-cancel; the session ends only on user cancel or the
+	  wall-clock ESP_PROV_SESSION_TIMEOUT_SEC. Uncommitted disconnects (bare BLE
+	  scan/connect without a protocomm WRITE) are never affected by this setting --
+	  they always re-advertise so the phone can reconnect.
+
+#
+# 4. SoftAP + HTTP/DNS transport
+#
+comment "SoftAP + HTTP/DNS transport"
+	depends on ESP_PROV_USE_SOFTAP
+
+config ESP_PROV_HTTP_CLOSE_AFTER_PROTO_VER
+	bool "Send Connection: close after GET/POST /proto-ver (recommended)"
+	default y
+	depends on ESP_PROV_USE_SOFTAP
+	help
+	  SoftAP HTTP serves one client at a time (accept → handle → close). If the phone
+	  idles after /proto-ver then opens a second TCP for /prov-session, that SYN waits
+	  in the listen backlog while prov-http blocks on the first socket — timing-dependent
+	  stalls. Sending Connection: close after the proto-ver response forces a clean
+	  reconnect so the next accept() serves /prov-session. Disable only if you must
+	  match a stack that requires keep-alive on one TCP for both steps.
+
 config ESP_PROV_HTTP_WORKER_STACK_SIZE
 	int "HTTP provisioning worker thread stack size"
 	default 16384
 	range 4096 32768
+	depends on ESP_PROV_USE_SOFTAP
 	help
 	  Stack size (bytes) for the thread that accepts HTTP on the SoftAP
 	  interface (mbedTLS and sockets use this stack).
@@ -92,12 +155,45 @@ config ESP_PROV_DNS_STACK_SIZE
 	int "DNS server thread stack size (:53, SoftAP captive DNS)"
 	default 6144
 	range 4096 32768
+	depends on ESP_PROV_USE_SOFTAP
 	help
 	  Lightweight UDP responder (parse query + send static answer pointing
 	  at SoftAP IP). LOG_MODE_IMMEDIATE runs vfprintf on this thread, so
 	  the budget is dominated by logging frames. 6144 covers worst-case;
 	  raise only if overflows that show as EXCCAUSE 28 in __l_vfprintf
 	  appear under dense DNS storms.
+
+menu "SoftAP IPv4"
+	depends on ESP_PROV_USE_SOFTAP
+
+config ESP_PROV_SOFTAP_IPV4_GATEWAY
+	string "SoftAP gateway / AP IPv4 address"
+	default "192.168.4.1"
+	help
+	  IPv4 address assigned to the SoftAP interface (HTTP, DNS answers, logs).
+	  Must match CONFIG_NET_DHCPV4_SERVER_OPTION_DNS_ADDRESS in prj.conf (Zephyr DHCP).
+	  When CONFIG_NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL is enabled with an empty URI
+	  override, option 114 uses this address at runtime as http://<gateway>/generate_204.
+
+config ESP_PROV_SOFTAP_IPV4_NETMASK
+	string "SoftAP IPv4 netmask"
+	default "255.255.255.0"
+	help
+	  Typically /24 for 192.168.4.x provisioning networks.
+
+config ESP_PROV_SOFTAP_DHCP_POOL_BASE
+	string "DHCPv4 lease pool base address"
+	default "192.168.4.10"
+	help
+	  First address passed to net_dhcpv4_server_start() for the address pool.
+	  Must be in the same subnet as ESP_PROV_SOFTAP_IPV4_GATEWAY.
+
+endmenu
+
+#
+# 5. Diagnostics (one choice + derived symbols)
+#
+comment "Diagnostics"
 
 choice ESP_PROV_DIAG_LEVEL
 	prompt "Provisioning diagnostics"
@@ -132,7 +228,7 @@ config ESP_PROV_DEVELOPER_TRANSPORT
 config ESP_PROV_SOFTAP_NET_HEX
 	bool
 	default y if ESP_PROV_DIAG_PACKETS
-	depends on ESP_PROV_DEVELOPER_TRANSPORT
+	depends on ESP_PROV_DEVELOPER_TRANSPORT && ESP_PROV_USE_SOFTAP
 	help
 	  Hex-dump DNS and TCP MSG_PEEK on SoftAP when Packet sniffing is selected.
 
@@ -165,104 +261,11 @@ endif # ESP_PROV_APP_TRACE
 
 endmenu
 
-menu "SoftAP IPv4 (provisioning)"
-	depends on NETWORKING
+# =============================================================================
+# BT HID (DualKey: pairing + advertising)
+# =============================================================================
 
-config ESP_PROV_SOFTAP_IPV4_GATEWAY
-	string "SoftAP gateway / AP IPv4 address"
-	default "192.168.4.1"
-	help
-	  IPv4 address assigned to the SoftAP interface (HTTP, DNS answers, logs).
-	  Must match CONFIG_NET_DHCPV4_SERVER_OPTION_DNS_ADDRESS and the host used in
-	  CONFIG_NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL_URI in prj.conf (Zephyr DHCP server).
-
-config ESP_PROV_SOFTAP_IPV4_NETMASK
-	string "SoftAP IPv4 netmask"
-	default "255.255.255.0"
-	help
-	  Typically /24 for 192.168.4.x provisioning networks.
-
-config ESP_PROV_SOFTAP_DHCP_POOL_BASE
-	string "DHCPv4 lease pool base address"
-	default "192.168.4.10"
-	help
-	  First address passed to net_dhcpv4_server_start() for the address pool.
-	  Must be in the same subnet as ESP_PROV_SOFTAP_IPV4_GATEWAY.
-
-endmenu
-
-menu "Physical buttons"
-
-config BUTTONS_IGNORE_KEY2
-	bool "Ignore second key GPIO (DevKit: floating GPIO17)"
-	default n
-	depends on GPIO
-	help
-	  When y, sw1 is never reported as pressed (gestures + IRQ cancel for key 2 off).
-	  Enable for ESP32-S3-DevKitC builds where GPIO17 is unwired. M5 DualKey: leave n.
-
-config BUTTONS_IRQ_PROV_CANCEL
-	bool "GPIO IRQ calls esp_prov_cancel_isr() while provisioning"
-	default y
-	depends on GPIO
-	help
-	  Falling edge (physical) on sw0 — pull-up + active-low in DT: press pulls low.
-	  Same for sw1 when CONFIG_BUTTONS_IGNORE_KEY2 is off. GPIO callback runs in ISR
-	  context and calls esp_prov_cancel_isr().
-	  Main sets buttons_provisioning_active_set(true) before queueing provisioning
-	  work so IRQ cancel is not ignored during the work-queue delay.
-	  Short press still calls esp_prov_cancel() from the main thread (preemptive
-	  socket shutdown); IRQ is an extra fast path, not the only path.
-
-config BUTTONS_DEBOUNCE_MS
-	int "Minimum time between press-edge events per key (ms)"
-	default 60
-	range 0 500
-	depends on GPIO
-	help
-	  Software debounce for BUTTON_EV_PRESS_EDGE_0/1 only. Ignores extra 0→pressed
-	  transitions on the same key within this window after the last accepted edge.
-	  0 disables debounce (e.g. tests). Long-hold timing still uses raw GPIO each poll.
-
-config BUTTONS_DEBUG_GPIO_IRQ
-	bool "Log GPIO edges for prov-cancel IRQ (rate-limited)"
-	default n
-	depends on BUTTONS_IRQ_PROV_CANCEL
-	help
-	  When enabled, printk which pin fired (sw0/sw1) and prov_active, at most once
-	  per 200 ms. Default off — IRQ cancel still works without serial spam.
-
-endmenu
-
-menu "Hardware watchdog (SoC MWDT)"
-
-config APP_HW_WATCHDOG
-	bool "Enable MWDT feed thread (reset if firmware stops feeding)"
-	default y
-	depends on WATCHDOG
-	help
-	  Uses devicetree alias watchdog0 (ESP32-S3 MWDT). A dedicated thread at
-	  K_PRIO_COOP(0) calls wdt_feed() periodically. If the whole Zephyr system
-	  is wedged so this thread never runs, the hardware resets the SoC.
-
-config APP_HW_WATCHDOG_TIMEOUT_MS
-	int "Watchdog expiry (ms)"
-	default 10000
-	range 500 120000
-	help
-	  Upper window passed to wdt_install_timeout() (Zephyr API, milliseconds).
-	  Must be larger than the feed interval with comfortable margin.
-
-config APP_HW_WATCHDOG_FEED_INTERVAL_MS
-	int "Feed period (ms)"
-	default 750
-	range 50 30000
-	help
-	  How often to call wdt_feed(). Keep well below APP_HW_WATCHDOG_TIMEOUT_MS.
-
-endmenu
-
-menu "DualKey LED / BLE HID"
+menu "BT HID (DualKey pairing + advertising)"
 
 config DUALKEY_BT_PAIR_MODE_TIMEOUT_MS
 	int "Max time in BT re-pair mode without completed bond (ms)"
@@ -282,16 +285,6 @@ config DUALKEY_BT_PAIR_SMP_STALL_MS
 	  complete within this window; advertising resumes until the mode timeout above
 	  (product_spec: ~30 s per attempt).
 
-config DUALKEY_BT_PAIR_LED_MIN_MS
-	int "Minimum BT re-pair blue blink before hiding success (ms)"
-	default 2000
-	range 0 60000
-	help
-	  After L2 encryption completes, pairing mode used to end immediately — SMP can finish
-	  in under one LED blink half-period, so the strip looked like it barely blinked. Keep
-	  the pairing modal (same blue blink) for at least this long after bond success, then
-	  turn it off. 0 restores the old behavior (hide as soon as L2 is reached).
-
 config DUALKEY_BT_ADV_NAME_IN_AD
 	bool "Put complete local name in advertising data (not only scan response)"
 	depends on BT
@@ -300,43 +293,88 @@ config DUALKEY_BT_ADV_NAME_IN_AD
 	  Adds BT_DATA_NAME_COMPLETE to the legacy advertising PDU. Some Windows stacks list
 	  devices more reliably when the name is in AD; it uses ~8 extra bytes of the AD budget.
 
-config DUALKEY_LED_BLINK_MS
-	int "Blue blink half-period for provisioning / BT pairing (ms)"
-	default 250
-	range 50 2000
+endmenu
 
-config DUALKEY_WIFI_BOOT_DELAY_MS
-	int "Delay after boot before STA join from saved credentials (ms)"
-	default 2500
-	range 0 60000
-	help
-	  Gives the stack time to finish init before the app coordinator issues
-	  NET_REQUEST_WIFI_CONNECT from NVS (esp_wifi_get_config). Set 0 only if
-	  you measure that join is safe earlier.
+# =============================================================================
+# Wi-Fi STA (steady-state connectivity)
+#
+# Layout in this menu:
+#   1. MQTT broker client       - tunables for the MQTT path on STA
+#   2. HTTP config server       - settings UI on STA (separate from prov HTTP)
+#
+# Boot STA timing + periodic retry interval live as compile-time constants in
+# src/application/app_coordinator.c and src/main.c (main passes retry interval ms).
+# =============================================================================
 
-config DUALKEY_WIFI_BOOT_IPV4_TIMEOUT_MS
-	int "Max wait for DHCPv4 after boot STA connect (ms)"
-	default 30000
-	range 3000 120000
-	help
-	  After a boot-time connect to the saved SSID, the coordinator waits this long
-	  for a preferred global IPv4 on the STA interface. On timeout it commands the
-	  Wi‑Fi LED to degraded (yellow) until link is good or policy clears it.
+menu "Wi-Fi STA (steady-state connectivity)"
 
-config DUALKEY_CONNECTIVITY_RETRY_INTERVAL_MS
-	int "Periodic retry interval for STA join + BLE adv recovery (ms)"
-	default 3000
-	range 500 60000
-	help
-	  Independent periodic retry interval used by the app coordinator for two
-	  separate cases:
-	   - Wi‑Fi STA: while wifi_credentials has a profile but the STA has no
-	     usable IPv4, re-issue NET_REQUEST_WIFI_CONNECT_STORED at this cadence
-	     (after the initial CONFIG_DUALKEY_WIFI_BOOT_DELAY_MS settle).
-	   - BLE HID: while bonded but not connected and connectable advertising
-	     is off, restart HID advertising at this cadence.
-	  Each subsystem owns its own next-attempt deadline; the two paths do not
-	  cross-gate (Wi‑Fi retries do not depend on BLE state and vice versa).
+#
+# 1. MQTT broker client
+#
+comment "MQTT broker client"
+
+config DUALKEY_MQTT_HOST_MAX
+	int "Max broker hostname length"
+	default 64
+	range 8 128
+
+config DUALKEY_MQTT_USER_MAX
+	int "Max MQTT username length"
+	default 32
+	range 0 64
+
+config DUALKEY_MQTT_PASS_MAX
+	int "Max MQTT password length"
+	default 64
+	range 0 128
+
+config DUALKEY_MQTT_CLIENT_ID_MAX
+	int "Max MQTT client id length"
+	default 32
+	range 8 64
+
+config DUALKEY_MQTT_RX_TX_BUF
+	int "MQTT client RX/TX buffer size"
+	default 256
+	range 128 1024
+
+config DUALKEY_MQTT_THREAD_STACK_SIZE
+	int "MQTT worker thread stack size"
+	default 6144
+	range 2048 16384
+
+config DUALKEY_MQTT_PUB_QUEUE_DEPTH
+	int "Queued publish requests (drops when full)"
+	default 8
+	range 2 32
+
+#
+# 2. HTTP config server (settings UI on STA -- not provisioning HTTP)
+#
+comment "HTTP config server (settings UI on STA)"
+
+config DUALKEY_HTTP_PORT
+	int "HTTP config server listen port (STA)"
+	default 80
+	range 1 65535
+
+config DUALKEY_HTTP_STACK_SIZE
+	int "HTTP config server thread stack size"
+	default 8192
+	range 4096 16384
+
+config DUALKEY_HTTP_WORK_BUF
+	int "HTTP per-request work buffer size"
+	default 512
+	range 256 2048
+
+endmenu
+
+# =============================================================================
+# Application coordinator (LED, thread, optional debug content)
+# =============================================================================
+
+menu "Application coordinator"
 
 config DUALKEY_APP_THREAD_STACK_SIZE
 	int "Application coordinator thread stack size"
@@ -346,9 +384,10 @@ config DUALKEY_APP_THREAD_STACK_SIZE
 	  Stack for the app coordinator k_thread (button polling, boot Wi‑Fi policy,
 	  connectivity LED). Previously this loop ran on the main thread stack.
 
-endmenu
-
-menu "Application diagnostics (DualKey)"
+#
+# Optional diagnostics (content; not Zephyr compile levels -- those are below)
+#
+comment "Diagnostics (optional content)"
 
 choice DUALKEY_APP_LOG_LEVEL
 	prompt "Application diagnostics"
@@ -396,61 +435,90 @@ config DUALKEY_LOG_LED_CONNECTIVITY_EACH_FRAME
 
 endmenu
 
-menu "MQTT and HTTP (STA config)"
+# =============================================================================
+# Platform: buttons (GPIO)
+# =============================================================================
 
-config DUALKEY_MQTT_HOST_MAX
-	int "Max broker hostname length"
-	default 64
-	range 8 128
+menu "Platform: buttons"
 
-config DUALKEY_MQTT_USER_MAX
-	int "Max MQTT username length"
-	default 32
-	range 0 64
+config BUTTONS_IGNORE_KEY2
+	bool "Ignore second key GPIO (DevKit: floating GPIO17)"
+	default n
+	depends on GPIO
+	help
+	  When y, sw1 is never reported as pressed (gestures + IRQ cancel for key 2 off).
+	  Enable for ESP32-S3-DevKitC builds where GPIO17 is unwired. M5 DualKey: leave n.
 
-config DUALKEY_MQTT_PASS_MAX
-	int "Max MQTT password length"
-	default 64
-	range 0 128
+config BUTTONS_IRQ_PROV_CANCEL
+	bool "GPIO IRQ calls esp_prov_cancel_isr() while provisioning"
+	default y
+	depends on GPIO
+	help
+	  Falling edge (physical) on sw0 — pull-up + active-low in DT: press pulls low.
+	  Same for sw1 when CONFIG_BUTTONS_IGNORE_KEY2 is off. GPIO callback runs in ISR
+	  context and calls esp_prov_cancel_isr().
+	  Main sets buttons_provisioning_active_set(true) before queueing provisioning
+	  work so IRQ cancel is not ignored during the work-queue delay.
+	  Short press still calls esp_prov_cancel() from the main thread (preemptive
+	  socket shutdown); IRQ is an extra fast path, not the only path.
 
-config DUALKEY_MQTT_CLIENT_ID_MAX
-	int "Max MQTT client id length"
-	default 32
-	range 8 64
+config BUTTONS_DEBOUNCE_MS
+	int "Minimum time between press-edge events per key (ms)"
+	default 60
+	range 0 500
+	depends on GPIO
+	help
+	  Software debounce for BUTTON_EV_PRESS_EDGE_0/1 only. Ignores extra 0→pressed
+	  transitions on the same key within this window after the last accepted edge.
+	  0 disables debounce (e.g. tests). Long-hold timing still uses raw GPIO each poll.
 
-config DUALKEY_MQTT_RX_TX_BUF
-	int "MQTT client RX/TX buffer size"
-	default 256
-	range 128 1024
-
-config DUALKEY_MQTT_THREAD_STACK_SIZE
-	int "MQTT worker thread stack size"
-	default 6144
-	range 2048 16384
-
-config DUALKEY_MQTT_PUB_QUEUE_DEPTH
-	int "Queued publish requests (drops when full)"
-	default 8
-	range 2 32
-
-config DUALKEY_HTTP_PORT
-	int "HTTP config server listen port (STA)"
-	default 80
-	range 1 65535
-
-config DUALKEY_HTTP_STACK_SIZE
-	int "HTTP config server thread stack size"
-	default 8192
-	range 4096 16384
-
-config DUALKEY_HTTP_WORK_BUF
-	int "HTTP per-request work buffer size"
-	default 512
-	range 256 2048
+config BUTTONS_DEBUG_GPIO_IRQ
+	bool "Log GPIO edges for prov-cancel IRQ (rate-limited)"
+	default n
+	depends on BUTTONS_IRQ_PROV_CANCEL
+	help
+	  When enabled, printk which pin fired (sw0/sw1) and prov_active, at most once
+	  per 200 ms. Default off — IRQ cancel still works without serial spam.
 
 endmenu
 
-menu "DualKey — subsystems and logging"
+# =============================================================================
+# Platform: hardware watchdog (SoC MWDT)
+# =============================================================================
+
+menu "Platform: hardware watchdog (SoC MWDT)"
+
+config APP_HW_WATCHDOG
+	bool "Enable MWDT feed thread (reset if firmware stops feeding)"
+	default y
+	depends on WATCHDOG
+	help
+	  Uses devicetree alias watchdog0 (ESP32-S3 MWDT). A dedicated thread at
+	  K_PRIO_COOP(0) calls wdt_feed() periodically. If the whole Zephyr system
+	  is wedged so this thread never runs, the hardware resets the SoC.
+
+config APP_HW_WATCHDOG_TIMEOUT_MS
+	int "Watchdog expiry (ms)"
+	default 10000
+	range 500 120000
+	help
+	  Upper window passed to wdt_install_timeout() (Zephyr API, milliseconds).
+	  Must be larger than the feed interval with comfortable margin.
+
+config APP_HW_WATCHDOG_FEED_INTERVAL_MS
+	int "Feed period (ms)"
+	default 750
+	range 50 30000
+	help
+	  How often to call wdt_feed(). Keep well below APP_HW_WATCHDOG_TIMEOUT_MS.
+
+endmenu
+
+# =============================================================================
+# Per-subsystem log compile levels
+# =============================================================================
+
+menu "Log compile levels (per subsystem)"
 
 comment "Audience model: ERR=consumer failures; WRN=field (degraded/cancel/start flows);"
 comment "INF=integrator timeline; DBG=maintainer. Protocol hex = DBG + ESP_PROV_DIAG_PACKETS."
@@ -473,19 +541,19 @@ config DUALKEY_LOG_LEVEL_PAIRING
 	help
 	  0=off 1=err 2=wrn 3=info 4=debug. Pairing policy and SMP-related connection logs.
 
-config DUALKEY_LOG_LEVEL_MQTT
-	int "Log compile level: MQTT + STA HTTP config (mqtt_*.c)"
-	default 3
-	range 0 4
-	help
-	  0=off 1=err 2=wrn 3=info 4=debug.
-
 config DUALKEY_LOG_LEVEL_BLE_HID
 	int "Log compile level: BLE HID (hog_gatt, hog_adv, dualkey_hid)"
 	default 3
 	range 0 4
 	help
 	  0=off 1=err 2=wrn 3=info 4=debug. HID transport and advertising, not provisioning GATT.
+
+config DUALKEY_LOG_LEVEL_MQTT
+	int "Log compile level: MQTT + STA HTTP config (mqtt_*.c)"
+	default 3
+	range 0 4
+	help
+	  0=off 1=err 2=wrn 3=info 4=debug.
 
 config DUALKEY_LOG_LEVEL_APP_CONTROLLER
 	int "Log compile level: app controller (main, coordinator, dualkey_wifi_sta)"

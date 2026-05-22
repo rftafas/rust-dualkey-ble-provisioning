@@ -7,6 +7,10 @@
 #include <zephyr/autoconf.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/kernel.h>
+#include <stdint.h>
+
+#define DUALKEY_CONNECTIVITY_RETRY_INTERVAL_MS 3000U
+
 #define LOG_LEVEL CONFIG_DUALKEY_LOG_LEVEL_APP_CONTROLLER
 #include <zephyr/logging/log.h>
 
@@ -58,7 +62,7 @@ int main(void)
 	 * Coordinator also starts operation-mode services (MQTT + mqtt_http) and tears them
 	 * down across provisioning / BT re-pair so those modes get a clean radio.
 	 */
-	app_coordinator_init();
+	app_coordinator_init(DUALKEY_CONNECTIVITY_RETRY_INTERVAL_MS);
 
 	return 0;
 }

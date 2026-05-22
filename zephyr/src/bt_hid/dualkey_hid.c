@@ -198,7 +198,7 @@ void dualkey_bt_repair_cancel(void)
 	}
 }
 
-void dualkey_hid_periodic_ensure_adv(void)
+void dualkey_hid_periodic_ensure_adv(uint32_t retry_interval_ms)
 {
 	static uint32_t s_ble_next_attempt_ms;
 	uint32_t now = k_uptime_get_32();
@@ -221,7 +221,7 @@ void dualkey_hid_periodic_ensure_adv(void)
 		return;
 	}
 
-	s_ble_next_attempt_ms = now + (uint32_t)CONFIG_DUALKEY_CONNECTIVITY_RETRY_INTERVAL_MS;
+	s_ble_next_attempt_ms = now + retry_interval_ms;
 
 	err = hog_adv_start();
 	if (err == 0) {

@@ -117,9 +117,12 @@ static void http_log_hex(const char *tag, const uint8_t *d, size_t n)
  * "SoftAP regression: prov scratch on heap starved Wi-Fi adapter (2026-04-29)".
  */
 
-static struct net_if *s_ap;
 static uint32_t s_cookie_id;
 static bool s_have_cookie;
+
+#if IS_ENABLED(CONFIG_ESP_PROV_USE_SOFTAP)
+
+static struct net_if *s_ap;
 
 static struct net_mgmt_event_callback s_ap_events_cb;
 
@@ -259,13 +262,22 @@ static int s_listen_fd = -1;
 static int s_tls_probe_fd = -1;
 static atomic_t s_http_cfd = ATOMIC_INIT(-1);
 
-/* One transport per session: BLE vs SoftAP protocomm (not both concurrently). */
+#endif /* CONFIG_ESP_PROV_USE_SOFTAP -- SoftAP statics + ap_events_handler */
+
+/* One transport per session: BLE vs SoftAP protocomm (not both concurrently).
+ * Always defined: esp_prov_transport_choice() is part of the public API and the
+ * transport-arbitration helpers stay compiled in single-transport builds (with
+ * cross-transport teardown short-circuited under #if guards below).
+ */
 K_MUTEX_DEFINE(s_transport_mu);
 static uint8_t s_transport_choice;
-static atomic_t s_softap_abandoned;
 
 /* -1: user cancel gated until session ready + cooldown (only if USER_CANCEL_COOLDOWN_MS > 0). */
 static int64_t s_user_cancel_ok_after_ms = -1;
+
+#if IS_ENABLED(CONFIG_ESP_PROV_USE_SOFTAP)
+
+static atomic_t s_softap_abandoned;
 
 static bool prov_http_dns_abort(void)
 {
@@ -320,13 +332,13 @@ static int enable_dhcp_and_ip(void)
 	LOG_INF("DHCP server started on SAP, base %s (pool size %u)",
 		CONFIG_ESP_PROV_SOFTAP_DHCP_POOL_BASE,
 		(unsigned int)CONFIG_NET_DHCPV4_SERVER_ADDR_COUNT);
-#if defined(CONFIG_NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL_URI)
-	if (sizeof(CONFIG_NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL_URI) > 1U &&
-	    CONFIG_NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL_URI[0] != '\0') {
+#if IS_ENABLED(CONFIG_NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL)
+	if (CONFIG_NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL_URI[0] != '\0') {
 		LOG_DBG("DHCP Offer/ACK include opt114 (RFC8910): %s",
 			CONFIG_NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL_URI);
 	} else {
-		LOG_WRN("DHCP opt114 URI empty -- set CONFIG_NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL_URI");
+		LOG_DBG("DHCP Offer/ACK include opt114 (RFC8910): auto http://%s/generate_204",
+			CONFIG_ESP_PROV_SOFTAP_IPV4_GATEWAY);
 	}
 #endif
 
@@ -467,6 +479,11 @@ static void softap_shutdown_work_fn(struct k_work *work)
 	(void)k_thread_join(&dns_thread_data, K_SECONDS(5));
 }
 
+K_WORK_DEFINE(softap_shutdown_work, softap_shutdown_work_fn);
+
+#endif /* CONFIG_ESP_PROV_USE_SOFTAP -- IP/DHCP, sockets, AP teardown work */
+
+#if IS_ENABLED(CONFIG_ESP_PROV_USE_BLE)
 static void ble_stop_only_work_fn(struct k_work *work)
 {
 	ARG_UNUSED(work);
@@ -474,11 +491,15 @@ static void ble_stop_only_work_fn(struct k_work *work)
 	esp_prov_ble_stop();
 }
 
-K_WORK_DEFINE(softap_shutdown_work, softap_shutdown_work_fn);
 K_WORK_DEFINE(ble_stop_only_work, ble_stop_only_work_fn);
+#endif /* CONFIG_ESP_PROV_USE_BLE */
 
 bool esp_prov_try_select_ble(void)
 {
+#if !IS_ENABLED(CONFIG_ESP_PROV_USE_BLE)
+	/* BLE transport not built: nothing to select. */
+	return false;
+#else
 	k_mutex_lock(&s_transport_mu, K_FOREVER);
 	if (s_transport_choice == ESP_PROV_TP_SOFTAP) {
 		k_mutex_unlock(&s_transport_mu);
@@ -487,18 +508,27 @@ bool esp_prov_try_select_ble(void)
 	if (s_transport_choice == ESP_PROV_TP_NONE) {
 		s_transport_choice = ESP_PROV_TP_BLE;
 		k_mutex_unlock(&s_transport_mu);
+#if IS_ENABLED(CONFIG_ESP_PROV_USE_SOFTAP)
 		atomic_set(&s_softap_abandoned, 1);
 		LOG_INF("Provisioning: BLE transport selected -- stopping SoftAP HTTP/DNS "
 			"(AP left up for scan; full AP stop at session end)");
 		(void)k_work_submit(&softap_shutdown_work);
+#else
+		LOG_INF("Provisioning: BLE transport selected (SoftAP not built)");
+#endif
 		return true;
 	}
 	k_mutex_unlock(&s_transport_mu);
 	return true;
+#endif
 }
 
 void esp_prov_try_select_softap(void)
 {
+#if !IS_ENABLED(CONFIG_ESP_PROV_USE_SOFTAP)
+	/* SoftAP transport not built: nothing to select. */
+	return;
+#else
 	k_mutex_lock(&s_transport_mu, K_FOREVER);
 	if (s_transport_choice == ESP_PROV_TP_BLE) {
 		k_mutex_unlock(&s_transport_mu);
@@ -507,11 +537,16 @@ void esp_prov_try_select_softap(void)
 	if (s_transport_choice == ESP_PROV_TP_NONE) {
 		s_transport_choice = ESP_PROV_TP_SOFTAP;
 		k_mutex_unlock(&s_transport_mu);
+#if IS_ENABLED(CONFIG_ESP_PROV_USE_BLE)
 		LOG_INF("Provisioning: SoftAP transport selected -- stopping BLE provisioning");
 		(void)k_work_submit(&ble_stop_only_work);
+#else
+		LOG_INF("Provisioning: SoftAP transport selected (BLE not built)");
+#endif
 		return;
 	}
 	k_mutex_unlock(&s_transport_mu);
+#endif
 }
 
 int esp_prov_transport_choice(void)
@@ -523,6 +558,8 @@ int esp_prov_transport_choice(void)
 	k_mutex_unlock(&s_transport_mu);
 	return c;
 }
+
+#if IS_ENABLED(CONFIG_ESP_PROV_USE_SOFTAP)
 
 static int read_http_headers(int fd, char *buf, size_t cap, size_t *out_len)
 {
@@ -1595,12 +1632,20 @@ static void http_server_thread(void *p1, void *p2, void *p3)
 	}
 }
 
+#endif /* CONFIG_ESP_PROV_USE_SOFTAP -- HTTP/DNS handlers + threads */
+
 static void prov_abort_net_work_fn(struct k_work *work)
 {
 	ARG_UNUSED(work);
 
-	/* Full teardown: sockets (noop if esp_prov_cancel() already shut them down) + BLE. */
+	/* Full teardown: sockets (noop if esp_prov_cancel() already shut them down) + BLE.
+	 * In single-transport builds, the unbuilt-side call collapses to a no-op:
+	 *   - SoftAP off -> prov_shutdown_prov_sockets() compiled out (no sockets to shut).
+	 *   - BLE off    -> esp_prov_ble_stop() is the stub from esp_prov_ble.c.
+	 */
+#if IS_ENABLED(CONFIG_ESP_PROV_USE_SOFTAP)
 	prov_shutdown_prov_sockets();
+#endif
 	esp_prov_ble_stop();
 }
 
@@ -1618,7 +1663,9 @@ void esp_prov_cancel(void)
 	/* Thread path: preemptive socket shutdown before work runs (ISR must use
 	 * esp_prov_cancel_isr() -- no zsock_* there).
 	 */
+#if IS_ENABLED(CONFIG_ESP_PROV_USE_SOFTAP)
 	prov_shutdown_prov_sockets();
+#endif
 	(void)k_work_submit(&prov_abort_net_work);
 }
 
@@ -1642,12 +1689,16 @@ bool esp_prov_user_cancel_may_run(void)
 
 int esp_prov_routine_run(struct esp_wifi_credentials *out)
 {
-	int listen_fd = -1;
 	int ret = ESP_PROV_ERR_INTERNAL;
+#if IS_ENABLED(CONFIG_ESP_PROV_USE_BLE)
 	bool ble_up = false;
+#endif
+#if IS_ENABLED(CONFIG_ESP_PROV_USE_SOFTAP)
+	int listen_fd = -1;
 
 	s_listen_fd = -1;
 	s_tls_probe_fd = -1;
+#endif
 
 	if (out == NULL) {
 		return ESP_PROV_ERR_INTERNAL;
@@ -1665,9 +1716,11 @@ int esp_prov_routine_run(struct esp_wifi_credentials *out)
 	k_mutex_lock(&s_transport_mu, K_FOREVER);
 	s_transport_choice = ESP_PROV_TP_NONE;
 	k_mutex_unlock(&s_transport_mu);
+#if IS_ENABLED(CONFIG_ESP_PROV_USE_SOFTAP)
 	atomic_clear(&s_softap_abandoned);
+#endif
 
-	LOG_DBG("Prov routine: delaying 2 s (RF/coexistence settle) before SoftAP bring-up");
+	LOG_DBG("Prov routine: delaying 2 s (RF/coexistence settle) before transport bring-up");
 	k_sleep(K_SECONDS(2));
 
 	/*
@@ -1690,6 +1743,7 @@ int esp_prov_routine_run(struct esp_wifi_credentials *out)
 		LOG_DBG("sec1: CTR-DRBG seeded in calm window (BLE/HTTP transport_open will reuse)");
 	}
 
+#if IS_ENABLED(CONFIG_ESP_PROV_USE_SOFTAP)
 	/* SoftAP bring-up matches samples/net/wifi/apsta_mode (see references/esp32_wifi_apsta.md):
 	 *   1. Configure AP IPv4 + netmask + gw + start DHCPv4 server on s_ap
 	 *   2. NET_REQUEST_WIFI_AP_ENABLE on net_if_get_wifi_sap()
@@ -1810,14 +1864,17 @@ int esp_prov_routine_run(struct esp_wifi_credentials *out)
 			K_THREAD_STACK_SIZEOF(dns_thread_stack), dns_server_thread, NULL, NULL, NULL,
 			K_PRIO_PREEMPT(10), 0, K_NO_WAIT);
 	k_thread_name_set(&dns_thread_data, "prov-dns");
+#endif /* CONFIG_ESP_PROV_USE_SOFTAP -- SoftAP setup, sockets, HTTP/DNS threads */
 
+#if IS_ENABLED(CONFIG_ESP_PROV_USE_BLE)
 	if (esp_prov_bt_enable() != 0) {
-		LOG_WRN("Bluetooth init failed; continuing with SoftAP only");
+		LOG_WRN("Bluetooth init failed; continuing without BLE");
 	} else if (esp_prov_ble_start() != 0) {
-		LOG_WRN("BLE provisioning advertising failed; continuing with SoftAP only");
+		LOG_WRN("BLE provisioning advertising failed; continuing without BLE");
 	} else {
 		ble_up = true;
 	}
+#endif /* CONFIG_ESP_PROV_USE_BLE */
 
 #if CONFIG_ESP_PROV_USER_CANCEL_COOLDOWN_MS > 0
 	s_user_cancel_ok_after_ms =
@@ -1841,6 +1898,8 @@ int esp_prov_routine_run(struct esp_wifi_credentials *out)
 	}
 
 	esp_prov_shared_stop_request();
+
+#if IS_ENABLED(CONFIG_ESP_PROV_USE_SOFTAP)
 	/* k_thread_join is idempotent: if BLE-wins teardown already joined these threads
 	 * (softap_shutdown_work_fn extension), the second call returns 0 immediately.
 	 */
@@ -1853,12 +1912,16 @@ int esp_prov_routine_run(struct esp_wifi_credentials *out)
 		zsock_close(s_tls_probe_fd);
 		s_tls_probe_fd = -1;
 	}
+#endif
 
+#if IS_ENABLED(CONFIG_ESP_PROV_USE_BLE)
 	if (ble_up) {
 		esp_prov_ble_stop();
 		/* HID resume is owned by app_coordinator_on_provisioning_finished(). */
 	}
+#endif
 
+#if IS_ENABLED(CONFIG_ESP_PROV_USE_SOFTAP)
 	if (listen_fd >= 0) {
 		zsock_close(listen_fd);
 	}
@@ -1871,6 +1934,7 @@ int esp_prov_routine_run(struct esp_wifi_credentials *out)
 	/* #region radio-state checkpoint */
 	dualkey_wifi_sta_log_radio_state("session-end post-wifi_ap_stop");
 	/* #endregion */
+#endif
 	esp_prov_sec1_reset(esp_prov_sec1_http());
 	esp_prov_sec1_reset(esp_prov_sec1_ble());
 	if (s_have_cookie) {
@@ -1882,6 +1946,7 @@ int esp_prov_routine_run(struct esp_wifi_credentials *out)
 	s_user_cancel_ok_after_ms = -1;
 	return ret;
 
+#if IS_ENABLED(CONFIG_ESP_PROV_USE_SOFTAP)
 cleanup_sock:
 	if (s_tls_probe_fd >= 0) {
 		zsock_close(s_tls_probe_fd);
@@ -1908,6 +1973,7 @@ cleanup_early:
 	esp_prov_shared_reset();
 	s_user_cancel_ok_after_ms = -1;
 	return ESP_PROV_ERR_INTERNAL;
+#endif /* CONFIG_ESP_PROV_USE_SOFTAP -- error/cleanup labels */
 }
 
 int esp_prov_run(struct esp_wifi_credentials *out)

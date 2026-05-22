@@ -1,6 +1,76 @@
 # Journal
 
-Lab notebook for this Zephyr bring-up: problems we hit, what caused them, and how we fixed them. Think of it as a **journal of the quest**—append as you go.
+Reproduction notebook for this Zephyr firmware: problems we hit, what caused them, and how we fixed them. It is written so someone can rebuild the project from the public sources, docs, patches, and logs without needing access to earlier unavailable implementations. Keep entries grounded in observable symptoms, local files, public platform behaviour, or protocol requirements.
+
+### Provisioning transports: `ESP_PROV_USE_BLE` / `ESP_PROV_USE_SOFTAP` (2026-05-06)
+
+**Purpose:** Build-time selection of which provisioning transports are compiled in. Both default to **`y`** (today's product image is unchanged). A product variant can ship **BLE-only** or **SoftAP-only** by setting one to `n`; **at least one must be enabled** — enforced both by a Kconfig `comment` (visibility-only) and by a `BUILD_ASSERT` in [src/esp_prov/esp_prov_internal.h](../src/esp_prov/esp_prov_internal.h) so a misconfigured build fails fast with `"At least one provisioning transport must be enabled"`.
+
+**Kconfig (no Zephyr-tree edits):** in [Kconfig](../Kconfig), `ESP_PROV_USE_BLE` and `ESP_PROV_USE_SOFTAP` use **`depends on`** chains over the upstream subsystems each transport needs (BLE: `BT && BT_PERIPHERAL && BT_SMP && BT_SETTINGS && BT_GATT_DYNAMIC_DB`; SoftAP: `NETWORKING && NET_IPV4 && NET_SOCKETS && NET_TCP && NET_UDP && NET_DHCPV4_SERVER && WIFI && NET_L2_WIFI_MGMT && NET_INTERFACE_NAME`). No `select` — the user keeps explicit control of system enables in `prj.conf`. If they trim `prj.conf`, the corresponding `ESP_PROV_USE_*` collapses to `n` automatically; if they trim too much, the Kconfig `comment` lights up and the C `BUILD_ASSERT` fails the build. The existing tunables (`ESP_PROV_HTTP_WORKER_STACK_SIZE`, `ESP_PROV_DNS_STACK_SIZE`, `ESP_PROV_HTTP_CLOSE_AFTER_PROTO_VER`, `ESP_PROV_BLE_IDLE_AFTER_DISCONNECT_SEC`, the `SoftAP IPv4` menu, etc.) now `depends on` the matching transport so they hide cleanly.
+
+**C-side guards:** in [src/esp_prov/esp_prov_run.c](../src/esp_prov/esp_prov_run.c), SoftAP-only static state (`s_ap`, `s_listen_fd`, `s_tls_probe_fd`, `s_softap_abandoned`, HTTP/DNS thread stacks, `enable_dhcp_and_ip` / `wifi_ap_*` / DHCP lease helpers, sock helpers, `softap_shutdown_work`) and the SoftAP HTTP/DNS handlers + threads are wrapped with `#if IS_ENABLED(CONFIG_ESP_PROV_USE_SOFTAP)`. The BLE-only `ble_stop_only_work` is wrapped with `#if IS_ENABLED(CONFIG_ESP_PROV_USE_BLE)`. `esp_prov_routine_run()` gates its SoftAP setup block (`net_if_get_wifi_sap` → AP enable → listen socket → HTTP/DNS threads), its BLE bring-up (`esp_prov_bt_enable` + `esp_prov_ble_start`), and the symmetric teardown blocks; `esp_prov_cancel*()` and `prov_abort_net_work_fn` skip `prov_shutdown_prov_sockets()` when SoftAP is off. Transport arbitration helpers (`esp_prov_try_select_ble`, `esp_prov_try_select_softap`, `esp_prov_transport_choice`) stay always-compiled but the cross-transport teardown (`softap_shutdown_work` / `ble_stop_only_work`) is `#if`-guarded to the transport that is built. [src/esp_prov/esp_prov_ble.c](../src/esp_prov/esp_prov_ble.c) has its body wrapped with `#if IS_ENABLED(CONFIG_ESP_PROV_USE_BLE) ... #else` and an `#else` branch with stubs for `esp_prov_ble_start()` / `esp_prov_ble_stop()` / `esp_prov_bt_enable()` so the routine and coordinator stay free of further `#if`s on the hot calls.
+
+**Build verification (2026-05-06):** clean both-on build still **`FLASH 814 644 B / DRAM 97.35 %`** on `esp32s3_devkitc/esp32s3/procpu`. BLE-only (`-DEXTRA_CONF_FILE=ble_only.conf` containing `CONFIG_ESP_PROV_USE_SOFTAP=n`): **`FLASH 811 436 B / DRAM 91.58 %`**. SoftAP-only (`CONFIG_ESP_PROV_USE_BLE=n`): **`FLASH 811 832 B / DRAM 93.50 %`**. Both-off attempt fails the build with the expected `_Static_assert("At least one provisioning transport must be enabled ...")`.
+
+**Lifecycle contract (post-provisioning clean state):** `esp_prov_routine_run()` enters with no SoftAP / DHCP / HTTP / DNS / BLE adv / BLE prov GATT active and exits the same way — every `*_start` it issues is paired with a `*_stop` on every exit path (success, cancel, timeout, error). The compile-time exclusion above makes that contract stronger by construction: a transport that is not built has nothing to leak. **The routine never decides what comes next** — once it returns (`ESP_PROV_OK`, `ESP_PROV_ERR_CANCELLED`, `ESP_PROV_ERR_TIMEOUT`, `ESP_PROV_ERR_INTERNAL`), the **app coordinator** owns the post-prov action: keep the new credentials and start STA + MQTT, **reboot** to let the boot path use them, resume HID after BLE down, etc. This separation is what lets a BLE-only or SoftAP-only image reuse the same coordinator unchanged.
+
+**Pointers for future maintainers:**
+- Big SoftAP `#if` regions in `esp_prov_run.c`: statics & `ap_events_handler`, `enable_dhcp_and_ip`/sock helpers/`softap_shutdown_work`, `read_http_headers` → `dns_server_thread`, and the matching SoftAP setup / teardown / cleanup-label blocks inside `esp_prov_routine_run()`.
+- `esp_prov_ble.c` body lives entirely inside the `#if IS_ENABLED(CONFIG_ESP_PROV_USE_BLE)` guard; the `#else` branch is just the three public-symbol stubs.
+- New transport-only knobs go under one of the existing `depends on ESP_PROV_USE_*` items — do **not** reach into Zephyr Kconfigs to express the dependency.
+
+### Product-policy timings: Kconfig → `#define` (2026-05-06)
+
+**Symptom / direction:** Five DualKey timing knobs were exposed as Kconfigs but never overridden in `prj.conf`; they encode fixed UX/product timing rather than deployment tuning.
+
+**Change:** Removed **`CONFIG_DUALKEY_BT_PAIR_LED_MIN_MS`**, **`CONFIG_DUALKEY_LED_BLINK_MS`**, **`CONFIG_DUALKEY_WIFI_BOOT_DELAY_MS`**, **`CONFIG_DUALKEY_WIFI_BOOT_IPV4_TIMEOUT_MS`**, and **`CONFIG_DUALKEY_CONNECTIVITY_RETRY_INTERVAL_MS`** from [Kconfig](../Kconfig). Defaults moved to file-local **`#define`**s next to each reader:
+- **`DUALKEY_BT_PAIR_LED_MIN_MS`** → [src/bt_hid/hog_conn.c](../src/bt_hid/hog_conn.c)
+- **`DUALKEY_LED_BLINK_MS`** → [src/application/led_app.c](../src/application/led_app.c) (LED controller owns blink cadence; nothing outside `led_app` drives pixels)
+- **`DUALKEY_WIFI_BOOT_DELAY_MS`** / **`DUALKEY_WIFI_BOOT_IPV4_TIMEOUT_MS`** → [src/application/app_coordinator.c](../src/application/app_coordinator.c)
+
+The cross-file retry cadence (**3000 ms**) is **`#define DUALKEY_CONNECTIVITY_RETRY_INTERVAL_MS`** in [src/main.c](../src/main.c); **`main()`** passes it to **`app_coordinator_init(retry_interval_ms)`**, which stores **`s_retry_interval_ms`** and passes the same value into **`dualkey_hid_periodic_ensure_adv(retry_interval_ms)`** — no shared constants header and BLE HID does not import coordinator policy except via this parameter.
+
+**Historical journal lines** that mention the old `CONFIG_DUALKEY_*` names are left unchanged (reproduction notes).
+
+### SoftAP captive portal: DHCP opt 114 (RFC 8910) + HTTP — how we use it (2026-05-05)
+
+**Purpose:** On an isolated SoftAP, phones run **captive-portal detection** (DNS to well-known names → often **HTTPS :443** probes, sometimes **HTTP :80** to a **Captive-Portal Identity** URI). **RFC 8910** defines DHCP **option 114** so the network can advertise that URI in **Offer/ACK**. Our stack combines that with **poisoned DNS** (option 6 → AP), **`GET /generate_204`** (and related paths) returning **`HTTP/1.0 204`**, and optional **:443** accept-and-close so probes do not wedge provisioning TCP.
+
+**Zephyr (`subsys/net/lib/dhcpv4/`):**
+- **`CONFIG_NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL`** (default **`n`** upstream) **gates** option **114**. If **`n`**, no opt **114** is sent — matches “generic Zephyr” behaviour without provisioning hacks.
+- **`CONFIG_NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL_URI`** depends on that bool. **Non-empty** → send that exact string as option **114**. **Empty** (our usual case) → at runtime build **`http://<DHCP-server-IPv4>/generate_204`** from **`ctx->server_addr`** (same IPv4 as the DHCP Server Identifier option), so the URI tracks the SoftAP IP without hardcoding **`192.168.4.1`** in Kconfig.
+- Re-apply local changes after **`west update`** via **`references/patches/zephyr-dhcpv4-captive-portal-uri.patch`** (diff vs **`origin/main`** in this workspace).
+- **2026-05-05:** Dropped added **C** comments / `#endif` label on the captive-portal encoder in **`dhcpv4_server.c`** and synced the patch file (Kconfig **help** text unchanged — not source comments).
+- **2026-05-05:** Added explicit **BT HID connect/disconnect** `LOG_INF` lines in **`src/bt_hid/hog_conn.c`** (peer address + disconnect reason) so console always shows whether BT could connect.
+
+**App (`prj.conf`):** **`CONFIG_NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL=y`** with **no** URI line — **default runtime URI** only. Keep **`CONFIG_NET_DHCPV4_SERVER_OPTION_DNS_ADDRESS`** aligned with **`CONFIG_ESP_PROV_SOFTAP_IPV4_GATEWAY`** (warning in **`esp_prov_run.c`** if they diverge). **`enable_dhcp_and_ip()`** logs opt **114** at **`LOG_DBG`**: override string if set, else **`auto http://<gateway Kconfig>/generate_204`** as a hint (on-wire URI uses **`server_addr`** from Zephyr).
+
+**Limits:** Opt **114** does **not** stop **HTTPS** probes to poisoned names; Android may still prefer **:443** first. Espressif PoP still uses **`http://<AP>/…`** paths — the captive stack improves **connectivity checks**, not the crypto path.
+
+### `src/` reorganized by subsystem theme (2026-04-30)
+
+**Context / Direction:** Before this change everything but the BLE-HID and provisioning code lived flat under `src/`: `app_coordinator.c`, `dualkey_wifi_sta.c`, `mqtt_http.c`, `led_app.c`, `buttons.c`, `app_wdt.c`, `dualkey_mqtt.c`, `mqtt_settings.c`, plus headers — 18 files mixed together. Reading `src/` gave no signal about which file was on which radio path. Preparing the project to be shared, the user asked for a flat-by-theme layout: only `main.c` directly under `src/`, the rest in named folders.
+
+**Change:** New layout (see `src/README.md` for the full table):
+- `src/main.c` — boot only.
+- `src/application/` — `app_coordinator.{c,h}`, `app_wdt.{c,h}`, `app_diag.h`, `app_hooks.h`, `buttons.{c,h}`, `led_app.{c,h}`. **No radio code here.**
+- `src/wifi/` — `dualkey_wifi_sta.{c,h}`, `dualkey_mqtt.{c,h}`, `mqtt_settings.{c,h}`, `mqtt_http.{c,h}`. The HTTP here is the **operation-mode** settings UI on STA — explicitly **not** mixed with provisioning HTTP, which stays in `esp_prov/esp_prov_run.c` (different interface, different lifetime, different Kconfig surface).
+- `src/bt_hid/` — unchanged (already grouped).
+- `src/esp_prov/` — unchanged (already grouped).
+
+Files were moved with `git mv` so blame survives. All `#include` lines today are bare (`#include "led_app.h"` etc.); rather than rewrite them with subfolder prefixes, `CMakeLists.txt` adds each theme folder to `target_include_directories(app PRIVATE …)`, so cross-theme includes (e.g. `bt_hid/hog_conn.c` → `led_app.h`) keep working with zero source-file edits. The `target_sources(app PRIVATE …)` list was reordered to mirror the folder layout with theme banners.
+
+Pristine build after the move: same FLASH (`814 472 B`) and DRAM (`97.35 %`) as the previous commit, no warnings, no errors — the layout change is structural only.
+
+**Rule:** New files go in the folder of their **subsystem theme**, not their type (no `headers/`, no `utils/`). The boundary is also our review boundary: a Wi-Fi change must not need to touch `bt_hid/`, and vice versa. Only `application/` is allowed to compose multiple themes (it's the coordinator). Provisioning HTTP stays in `esp_prov/`; operation HTTP stays in `wifi/`. If a future change tempts you to put a shared HTTP helper in one of them, push it into a new neutral folder instead — never cross-contaminate the two.
+
+### Default build is now debug-off; debug.conf overlay restores DBG (2026-04-30)
+
+**Context / Direction:** With provisioning + post-prov HID pairing + STA join + MQTT all working end-to-end, the dev-time DBG knobs in `prj.conf` (LOG ceiling at 4, app-log Debug, prov subsystem at level 4, `ESP_PROV_DIAG_EXTENDED`, DHCP server at DBG) are no longer the right baseline. They flooded the USB-Serial/JTAG console (~30 lines per protocomm round trip even after the BT host went to WRN) and added flash for format strings nobody reads in steady state.
+
+**Change:** `prj.conf` now bakes in the **steady-state**: `CONFIG_LOG_MAX_LEVEL=3` (no LOG_DBG compiles in), per-subsystem DBG overrides for prov / app / DHCP commented out, `ESP_PROV_DIAG_LEVEL` choice left at default (`OFF`). Plain `west build` produces the quiet, production-style image -- **no overlay required**. New `debug.conf` overlay (`west build -- -DEXTRA_CONF_FILE=debug.conf`) flips the DBG knobs back as a single-file change for dev sessions; existing `trace-app.conf` overlay adds payload hex on top of that. The previous `production.conf` overlay was deleted -- it became redundant once `prj.conf` itself was the production baseline (and the older "Cached `EXTRA_CONF_FILE=production.conf` silently kept LOG_DBG off across non-pristine builds" trap, journal below, is gone with it). **FLASH dropped from 821 388 B → 814 472 B (~6.7 KiB)** at the same DRAM use; the same prov/HID/Wi‑Fi/MQTT smoke test still passes after a pristine rebuild on each path.
+
+**Rule:** Before adding a new `LOG_DBG` line, decide whether it belongs on `prj.conf`'s steady-state INF stream or only behind `debug.conf` / `trace-app.conf`. Defaults under Kconfig `DUALKEY_LOG_LEVEL_*` are 3 (INF) and `ESP_PROV_DIAG_OFF` precisely so the steady state stays quiet without per-line `#if`. Re-enabling DBG always means flipping `CONFIG_LOG_MAX_LEVEL` to 4 first; everything else is a no-op while the ceiling is 3.
 
 ### Provisioning payload hex must require both DBG and "Packet sniffing" Kconfig (2026-04-30)
 
@@ -107,7 +177,7 @@ For step-by-step setup, see [env_setup.md](env_setup.md). For product and provis
 **Multiple projects or Zephyr versions:** Relying on a single “floating” **`main`** checkout is how you end up on the wrong OS revision without noticing (see **Zephyr version vs workspace reality** below). Practical approach:
 
 1. Keep **West** + **`modules/`** driven by **`zephyr/west.yml`** at the commit you checked out.
-2. When you need a **different Zephyr version for another project**, **change the distro in the `zephyr/` folder deliberately**: **`cd zephyr`**, **`git fetch`**, **`git checkout vX.Y.Z`** (or another ref), then **West topdir** → **`west update`** so modules match that manifest.
+2. When you need a **different Zephyr version**, **change the distro in the `zephyr/` folder deliberately**: **`cd zephyr`**, **`git fetch`**, **`git checkout vX.Y.Z`** (or another ref), then **West topdir** → **`west update`** so modules match that manifest.
 3. Rebuild apps with **`west build -p always`** (or a clean **`build/`**) after a Zephyr jump.
 
 **Why manual checkout in `zephyr/`:** It is explicit, diffable, and matches how teams pin releases. Workspace-level manifest experiments (alternate **`west.yml`** locations) are easy to misconfigure; the tutorial + pinned **`zephyr/`** Git ref stays the reliable pattern.
@@ -132,7 +202,7 @@ Cross-reference for the main fixes we validated in **`esp-ble-provisioning`** (d
 | **Kernel heap CMake warning** | **`CONFIG_HEAP_MEM_POOL_SIZE=20480`** was **below** the Kconfig sum of **`HEAP_MEM_POOL_ADD_SIZE_*`** (e.g. **51200 + 25600 + 4096 = 80896** on esp32s3_devkitc + Wi‑Fi + BT + board). Build **forced** the higher value anyway. | Set **`CONFIG_HEAP_MEM_POOL_SIZE=80896`** in **`prj.conf`** to match the sum and silence the warning (same runtime RAM as before). |
 | **mbedTLS CMake WARNING** | **`CONFIG_MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS=y`** triggers **`legacy_support.cmake`** **`message(WARNING …)`** — intentional upstream noise until PSA-only consumers. | Keep for **hostap** + **sec1** legacy includes; comment in **`prj.conf`**. Removing it needs a larger refactor, not a one-line toggle. |
 | **Cancel / timeout stuck on HTTP** | **`zsock_shutdown()`** alone did not always unblock **`recv()`** on ESP32 Wi‑Fi offload; **`prov-http`** stayed in **`read_http_headers()`**. | **`prov_shutdown_http_client_socket()`**: **shutdown + `atomic_cas` + `zsock_close`** on the active client fd; accept path avoids double-close. |
-| **Android “kicking” / cellular bypass** | **HTTP/1.1** captive **204** + **`Connection: close`** correlated with captive flaps again; Rust used **HTTP/1.0 204**. | Captive probes: **`HTTP/1.0 204`**, **`Content-Length: 0`** only; extra path tokens **`gen_204`**, **`captiveportal`**, **`networkcheck`**. |
+| **Android “kicking” / cellular bypass** | **HTTP/1.1** captive **204** + **`Connection: close`** correlated with captive flaps again. Android behaved more consistently when the captive probe response was minimal and closed by protocol version rather than an explicit keep-alive/close policy. | Captive probes: **`HTTP/1.0 204`**, **`Content-Length: 0`** only; extra path tokens **`gen_204`**, **`captiveportal`**, **`networkcheck`**. |
 | **Cancel button ignored** | (1) **`s_prov_active`** was only set when **`prov_work_handler`** started → **IRQ** saw **0** during work-queue delay. (2) IRQ-only mode **disabled** main-thread **`esp_prov_cancel()`**, which does **immediate** socket shutdown. | **`buttons_provisioning_active_set(true)`** **before** **`k_work_submit_to_queue(prov_work)`**; short press **always** calls **`esp_prov_cancel()`** when busy; IRQ remains an extra path. |
 | **Early `ESP_PROV_ERR_CANCELLED` (~6 s)** | **`result=1`** is **cancel**, not **`ESP_PROV_ERR_TIMEOUT`**. Short press / GPIO IRQ right after bring-up (release bounce after long-hold start, noise) called **`esp_prov_cancel()`** / **`esp_prov_cancel_isr()`**. | **Spec default:** **`CONFIG_ESP_PROV_USER_CANCEL_COOLDOWN_MS=0`** so cancel is **immediate** (product_spec). Optional **non-zero** **`esp_prov_user_cancel_may_run()`** gate: lab debounce only. **`prov_controller`** timeout still **`esp_prov_cancel()`** ungated. |
 | **GPIO IRQ cancel never fired** | **`GPIO_INT_EDGE_TO_ACTIVE`** + **`GPIO_ACTIVE_LOW`** depends on logical-edge inversion in **`gpio_pin_interrupt_configure()`**; on ESP32 **`gpio_esp32`** the BOOT / pull-up key often did not see ISR edges. | **`GPIO_INT_EDGE_FALLING`** (physical press). IRQ **`esp_prov_cancel_isr()`** when **`s_prov_active`** (no cooldown in ISR). |
@@ -145,22 +215,22 @@ Cross-reference for the main fixes we validated in **`esp-ble-provisioning`** (d
 | **Timing: fast OK, slow stuck before PoP** | Same **single-accept** issue **after** **`/proto-ver`**: idle keep-alive on first TCP while the app opens **another** TCP for **`/prov-session`** → second connection queued, **`prov-http`** still in **`recv`** on the first. | **`CONFIG_ESP_PROV_HTTP_CLOSE_AFTER_PROTO_VER`**: **`Connection: close`** on **GET/POST `/proto-ver`** so the client reconnects and **`accept()`** runs for **`/prov-session`**. |
 | **“Failure” right after `/proto-ver` (ret -104)** | Client obeys **`Connection: close`** and closes the TCP; **`read_http_headers`** sees **EOF** (**`-ECONNRESET`**, **-104**). Logs looked like **HTTP stuck** / **`prov-c` trace “header read failed”** but it is **expected** before the next **`accept`** for **`/prov-session`**. | **`expect_peer_close_next_hdr`** in **`http_handle_client`**: treat that EOF as **INF** (no **`esp_prov_trace_note`**). |
 | **PoP / sec1 stack on `prov-http`** | **`esp_prov_sec1_process_session`** and mbedTLS can run deep on the **HTTP worker** thread; **12 KiB** was marginal vs **DNS** at **16 KiB**. | **`CONFIG_ESP_PROV_HTTP_WORKER_STACK_SIZE=16384`** in **`prj.conf`**. |
-| **Espressif app fails at “checking provisioning status”** | **`RespGetStatus`** used **`WifiStationState.Connecting(1)`** before apply (Rust uses **Disconnected(2)**) and, when “done”, nested **`WifiConnectedState`** with **only `ssid`** — strict clients expect **`ip4_addr`** etc. or **no** `state` oneof (Rust sends **only** `status` + `sta_state=Connected`). | **`esp_prov_pb.c`**: pre-apply GetStatus → **Disconnected**; success → **Connected** with **no** nested `WifiConnectedState` (Rust **`encode_resp_get_status`** parity). |
+| **Espressif app fails at “checking provisioning status”** | **`RespGetStatus`** used **`WifiStationState.Connecting(1)`** before apply and, when “done”, nested **`WifiConnectedState`** with **only `ssid`**. Strict clients expect **`ip4_addr`** etc. if that nested state is present, or no nested `state` oneof at all. | **`esp_prov_pb.c`**: pre-apply GetStatus → **Disconnected**; success → **Connected** with **only** `status` + `sta_state=Connected` and no nested `WifiConnectedState`. |
 | **App failure after device “success” (`HTTP TX 200 aborted`)** | **`signal_finished()`** ran inside **`esp_prov_shared_dispatch_config`** before **`respond_bin()`**. **`prov_http_dns_abort()`** includes **`esp_prov_shared_is_finished()`**, so **`send_all()`** aborted and the **last encrypted prov-config bytes never left the TCP socket** — phone saw incomplete response; firmware still logged provisioning done. | **`esp_prov_shared_signal_finished()`** only after transport TX: HTTP after **`respond_bin`**, BLE after notify/buffer; dispatch only sets **`finished_out`**. |
 | **BLE last step + HCI 0x16 after `RSP-BUFFERED(expect-READ)`** | **`bt_gatt_notify`** failed (no CCCD / **-EINVAL**); app uses **Read** on FF52. **`signal_finished()`** still ran immediately → **`wait_done`** → **`esp_prov_ble_stop()`** dropped the link **before** the phone read the 8-byte final response. | **`ble_cfg_finish_signal_after_read`**: if **`finished`** and **`notify != 0`**, defer **`signal_finished()`** until **`prov_read_ep`** has delivered **`offset+ret >= rsp_cfg_len`**. |
 | **Zephyr style / upstream DHCP** | Ad-hoc C style in OS patches; need a single reference for **`checkpatch`** and contribute docs. | **`.cursor/rules/zephyr-coding-standards.mdc`** + pointer in **`references/env_setup.md`**. |
 | **SoftAP IP vs DHCP option 6 drift** | **`AP_IP_ADDR`** / **`DHCP_BASE`** were **`#define`** in **`esp_prov_run.c`** while **`CONFIG_NET_DHCPV4_SERVER_OPTION_*`** lived in **`prj.conf`** — easy to desync DNS vs gateway. | App Kconfig **`CONFIG_ESP_PROV_SOFTAP_IPV4_*`** / **`CONFIG_ESP_PROV_SOFTAP_DHCP_POOL_BASE`**; **`CONFIG_NET_DHCPV4_SERVER_OPTION_*`** in **`prj.conf`** (Zephyr DHCP); **`strcmp`** **WRN** if DNS option ≠ gateway. |
-| **DHCP opt114 naming / empty URI** | Long **`CONFIG_NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL_URI`**; empty string skips option (RFC 8910). | Naming matches **`NET_DHCPV4_SERVER_OPTION_*`** trend; empty string = off (no extra bool) — see plan / Zephyr **`Kconfig` help. |
+| **DHCP opt114 (RFC 8910)** | Need portal URI in Offer/ACK without baking **`192.168.4.1`** into every tree. | **`CONFIG_NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL`** gates opt **114**. **`CAPTIVE_PORTAL_URI`** override optional; if empty, Zephyr builds **`http://<server_addr>/generate_204`**. App uses **`CAPTIVE_PORTAL=y`** + empty URI (**`prj.conf`**). See journal section *SoftAP captive portal: DHCP opt 114*. |
 | **HID + provisioning GATT coexistence** | Static **`BT_GATT_SERVICE_DEFINE`** registers provisioning at boot → HID + prov both in ATT; **`bt_gatt_service_*`** missing at link time without **`CONFIG_BT_GATT_DYNAMIC_DB`**. | Prov service → runtime **`bt_gatt_service_register`** / **`unregister`**; **`CONFIG_BT_GATT_DYNAMIC_DB=y`**; prov **`ble_connected`** gated by **`prov_gatt_registered`**. |
 | **Second key dead + LED0 flicker with console** | **`BUTTONS_IGNORE_KEY2`** forced **`k2=false`**; USB **`LOG_IMMEDIATE`** IRQs preempted **SPI2** WS2812 bitstream → first pixel unstable. | Kconfig optional **`CONFIG_BUTTONS_IGNORE_KEY2`**; default board fragment **no longer** forces **`y`** (use Kconfig only if GPIO17 unwired). **`led_strip_update_rgb`** wrapped in **`irq_lock()`** / **`irq_unlock()`**. |
 | **Prov log asymmetry (HTTP hex vs BLE)** | **`http_log_hex`** always ran for SoftAP 200 bodies; BLE only via **`esp_prov_trace_*`**. | **`http_log_hex`** gated by **`PKT_LOG`/`CONSOLE_PROBE`/`APP_TRACE`**; **`ESP_PROV_DEVELOPER_TRANSPORT`** parent for **`SOFTAP_NET_HEX`**; BLE logs SoftAP-only MSG_PEEK note. |
 | **DualKey vs PROV overlap at prov entry** | **`pairing_mode`** could stay set after BT re-pair. | **`dualkey_hid_suspend_for_provisioning()`** clears **`pairing_mode`**, SMP timeout work, pairing LED modal. |
 | **“DualKey” on BLE during SoftAP prov; one dim blue LED** | First HTTP prov endpoint calls **`esp_prov_try_select_softap()`** → **`esp_prov_ble_stop()`**, which used to **`dualkey_hid_resume_after_provisioning()`** → HID advertised **DualKey** while HTTP session still running. Modal blue used **`apply_rgb(..., s_led_logical_on[k])`** so one pixel could stay dim. | **`esp_prov_ble_stop()`** no longer resumes HID; **`dualkey_hid_resume_after_provisioning()`** only after **`esp_prov_routine_run()`** exits. Provisioning/pairing modal: both pixels **`apply_rgb(..., true)`**. |
 | **Board `boards/*.conf` split** | **`boards/esp32s3_devkitc_procpu.conf`** duplicated APSTA / Wi‑Fi buffer tuning / dev-transport flags vs **`prj.conf`**. | Merged into **`prj.conf`**; removed the fragment — build targets one board; provisioning remains portable source. |
-| **BLE prov drops immediately (HCI 0x16) + “reject connection while provisioning”** | **`hid_connected`** ran for **every** ACL; when **`hid_suspended`** (Wi‑Fi prov active) it called **`bt_conn_disconnect`** — that was the **provisioning** central, not a stray HID client. Rust **`ble_hid`** stops the HID task before prov; Zephyr must **ignore** the link, not tear it down. | **`hid_suspended`**: **`return`** only (no disconnect). |
+| **BLE prov drops immediately (HCI 0x16) + “reject connection while provisioning”** | **`hid_connected`** ran for **every** ACL; when **`hid_suspended`** (Wi‑Fi prov active) it called **`bt_conn_disconnect`** — that was the **provisioning** central, not a stray HID client. During provisioning, HID must stop claiming ACLs and let the provisioning GATT path own the connection. | **`hid_suspended`**: **`return`** only (no disconnect). |
 | **BT HID layout + pairing UX (2026-04-10)** | Monolithic **`dualkey_hog.c`**; second key‑2 long‑press re‑entered repair; SMP watchdog only ran after **`connected`**; Windows centrals often expect **GAP Appearance** in AD. | Split: **`src/bt_hid/`** — **`hog_gatt.c`**, **`hog_adv.c`** (**`BT_APPEARANCE_HID_KEYBOARD`** + optional **`CONFIG_DUALKEY_BT_ADV_NAME_IN_AD`**), **`hog_conn.c`** (**`bt_conn_auth_cb`**: **`pairing_confirm`** + **`cancel`**), **`dualkey_hid.c`**. **`dualkey_bt_repair_cancel()`** when **`dualkey_hid_pairing_mode_active()`**. Pairing: **`CONFIG_DUALKEY_BT_PAIR_MODE_TIMEOUT_MS`** (5 min mode) + **`CONFIG_DUALKEY_BT_PAIR_SMP_STALL_MS`** (~30 s per ACL); **`hog_arm_pairing_session()`** / **`pairing_timer_reschedule()`**. |
 | **Provisioning packet / SoftAP “sniff” logs** | Legacy per-symbol toggles; noisy on serial. | **`Kconfig`**: **`ESP_PROV_DIAG_LEVEL`** (Off / User / Extended / Packet sniffing) derives **`ESP_PROV_PKT_LOG`**, **`CONSOLE_PROBE`**, **`APP_TRACE`**, **`DEVELOPER_TRANSPORT`**, **`SOFTAP_NET_HEX`**. **`trace-app.conf`** sets **Packet sniffing**. |
-| **Per-pixel WS2812 + Rust-style LED controller** | One combined Wi‑Fi+HID hue lit **both** pixels; product/Rust use **Wi‑Fi pixel vs BT pixel** independently. | **`led_app.c`**: `wifi_status_rgb` / `bt_status_rgb` (**`NET_REQUEST_WIFI_IFACE_STATUS`**, **`dualkey_hid_is_bonded`**), **`LED_PIXEL_FOR_KEY`** chain swap, internal **solid vs blink** + **`frame_to_pixels`**. |
+| **Per-pixel WS2812 LED controller** | One combined Wi‑Fi+HID hue lit **both** pixels; the product behaviour needs independent **Wi‑Fi pixel vs BT pixel** status. | **`led_app.c`**: `wifi_status_rgb` / `bt_status_rgb` (**`NET_REQUEST_WIFI_IFACE_STATUS`**, **`dualkey_hid_is_bonded`**), **`LED_PIXEL_FOR_KEY`** chain swap, internal **solid vs blink** + **`frame_to_pixels`**. |
 | **Factory reset incomplete** | **`dualkey_factory_reset`** only cleared BLE bonds. | **`esp_wifi_restore()`** + **`dualkey_mqtt_settings_factory_reset()`** (`settings_save_subtree("dualkey/mqtt")`) + **`bt_unpair`** + reboot. |
 | **GPIO IRQ printk flood + bounce → duplicate press edges** | **`prov_irq_log_work_fn`** ran every edge; **`fsm_poll`** emitted a **`PRESS_EDGE`** on every 0→1 without a quiet window. | **`CONFIG_BUTTONS_DEBUG_GPIO_IRQ`** (default off): no IRQ log spam; when on, **sw0/sw1** label + **200 ms** rate limit. **`CONFIG_BUTTONS_DEBOUNCE_MS`** (default **60**): min interval between accepted press edges per key. |
 | **BLE prov adv `bt_le_adv_start -12` after HID** | HID **`bt_conn_disconnect`** + prov **`bt_le_adv_start`** back-to-back; controller/host not ready (**`-ENOMEM`**). | **`hog_wait_hid_acl_cleared(1500)`** after **`dualkey_hid_suspend_for_provisioning()`** in **`esp_prov_ble_start()`**. **`hid_connected`**: still **no disconnect** when suspended (provisioning phone uses same ACL rule as journal). |
@@ -196,13 +266,13 @@ Cross-reference for the main fixes we validated in **`esp-ble-provisioning`** (d
 
 **Context:** `.west/config` had `manifest.path = zephyr`, so **`zephyr/west.yml`** was used and **`esp-ble-provisioning/west.yml`** was ignored — `west update` never moved `zephyr` to **`v4.2.0`** from the app manifest.
 
-**Change:** **`C:\Projetos\zephyrprojects\west.yml`** is the single manifest (West topdir = `zephyrprojects`). **`.west/config`:** `manifest.path = .`, `manifest.file = west.yml`. **`git init`** at the topdir tracks only **`west.yml`** + **`.gitignore`** (ignore `zephyr/`, `modules/`, `esp-ble-provisioning/`). Removed **`esp-ble-provisioning/west.yml`**. Updated [README.md](../README.md) and [env_setup.md](env_setup.md).
+**Change:** A workspace-root **`west.yml`** was briefly used as the single manifest (West topdir = the parent workspace). **`.west/config`:** `manifest.path = .`, `manifest.file = west.yml`. **`git init`** at the topdir tracked only **`west.yml`** + **`.gitignore`** (ignore `zephyr/`, `modules/`, `esp-ble-provisioning/`). Removed **`esp-ble-provisioning/west.yml`**. Updated [README.md](../README.md) and [env_setup.md](env_setup.md).
 
 ### West manifest back to default (`zephyr/west.yml`) (2026-04-08)
 
 **Context / direction:** Prefer the **upstream default** layout: **`.west/config`** **`manifest.path = zephyr`**, **`manifest.file = west.yml`**. OS + module pins follow **`zephyr/`** Git state + **`west update`**.
 
-**Change:** Removed workspace-root **`zephyrprojects/west.yml`**. Set **`.west/config`** back to **`path = zephyr`**. Refreshed [README.md](../README.md) and [env_setup.md](env_setup.md) (bootstrap uses **`west init -m … --mr v4.2.0`** as example).
+**Change:** Removed the workspace-root **`west.yml`**. Set **`.west/config`** back to **`path = zephyr`**. Refreshed [README.md](../README.md) and [env_setup.md](env_setup.md) (bootstrap uses **`west init -m … --mr v4.2.0`** as example).
 
 ### Zephyr version vs workspace reality — how to update (2026-04-08)
 
@@ -257,7 +327,7 @@ Cross-reference for the main fixes we validated in **`esp-ble-provisioning`** (d
 
 **Symptom:** Phone gets a lease and many **DNS RX** lines; **`HTTP: idle on :80 (no TCP accept yet)`** persists — no **`POST /prov-session`**, so proof-of-possession never runs.
 
-**Likely causes:** (1) Android marks the network “no internet” and keeps app traffic on cellular until captive checks pass; (2) with **APSTA**, **`bind(INADDR_ANY)`** on TCP :80 may not match how the offload stack delivers packets to the SoftAP address (Rust binds HTTP to **`192.168.4.1`** only).
+**Likely causes:** (1) Android marks the network “no internet” and keeps app traffic on cellular until captive checks pass; (2) with **APSTA**, **`bind(INADDR_ANY)`** on TCP :80 may not match how the offload stack delivers packets to the SoftAP address. Bind the provisioning HTTP socket to the SoftAP address (**`192.168.4.1`**) first.
 
 **Fix (app `esp_prov_run.c`):** Bind the HTTP listen socket to **`192.168.4.1`** first, fall back to **`INADDR_ANY`** if bind fails. Treat **`GET /`** (and **`GET /?…`**) as captive **204**. Extend captive path substrings (**`connectivitycheck`**, **`gstatic`**, **`msftconnecttest`**, etc.). Log DNS **qname** so logs show whether **`connectivitycheck.gstatic.com`** (or Private DNS bypass) is in play.
 
@@ -267,11 +337,11 @@ Cross-reference for the main fixes we validated in **`esp-ble-provisioning`** (d
 
 ### Zephyr DHCP option 114 (RFC 8910 captive portal URI) for SoftAP HTTP :80 (2026-04-09)
 
-**Context:** Rust **`wifi_ap`** sets **`captive_url = "http://192.168.4.1/generate_204"`** in DHCP (RFC 8910); ESP-IDF **lwIP** **`dhcpserver.c`** supports **`DHCP_OPTION_CAPTIVEPORTAL_URI`**. Upstream Zephyr **`net_dhcpv4_server`** had no option **114**, so Android was not steered to **HTTP :80** for captive checks (only **HTTPS :443** to poisoned DNS names).
+**Context:** RFC 8910 defines DHCP option **114** for a captive portal URI, and ESP-IDF **lwIP** **`dhcpserver.c`** supports **`DHCP_OPTION_CAPTIVEPORTAL_URI`**. Upstream Zephyr **`net_dhcpv4_server`** had no option **114**, so Android was not steered to **HTTP :80** for captive checks (only **HTTPS :443** to poisoned DNS names).
 
-**Fix:** Patch **`zephyr/subsys/net/lib/dhcpv4/`** — **`CONFIG_NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL_URI`**, encoder **`dhcpv4_encode_captive_portal_uri_option()`**, included in **Offer** and **ACK** before **END**. App **`prj.conf`:** **`CONFIG_NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL_URI="http://192.168.4.1/generate_204"`**. Re-apply from **`references/patches/zephyr-dhcpv4-captive-portal-uri.patch`** after **`west update`**. Long-term: upstream PR to Zephyr.
+**Fix (current model):** Patch **`zephyr/subsys/net/lib/dhcpv4/`** — bool **`CONFIG_NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL`**, optional string **`CONFIG_NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL_URI`**, encoder **`dhcpv4_encode_captive_portal_uri_option(ctx, …)`** in **Offer** and **ACK** before **END**. When **`CAPTIVE_PORTAL=y`** and the URI string is **empty**, the URI is **`http://<ctx->server_addr>/generate_204`**. App **`prj.conf`:** **`CONFIG_NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL=y`** (no URI override — default runtime URI). Re-apply from **`references/patches/zephyr-dhcpv4-captive-portal-uri.patch`** after **`west update`**. Long-term: upstream PR to Zephyr.
 
-**Verify:** **`west build`** must use **`zephyrprojects/zephyr`** (patched tree). A separate **`C:/Projetos/zephyr`** checkout **without** this patch has **no** opt **114** in **`dhcpv4_server.c`**. **`build/zephyr/.config`** should contain **`CONFIG_NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL_URI="..."`**. At runtime, **`enable_dhcp_and_ip()`** logs **`DHCP Offer/ACK include opt114 (RFC8910): …`** when the string is non-empty. Android may still prefer **HTTPS** probes first; opt **114** does not force **:80** on all OS versions.
+**Verify:** **`west build`** must use the patched Zephyr tree from the active West workspace. A checkout **without** this patch has **no** opt **114** in **`dhcpv4_server.c`**. **`build/zephyr/.config`** should contain **`CONFIG_NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL=y`** (and empty **`CAPTIVE_PORTAL_URI`** for our default). At **`LOG_DBG`**, **`enable_dhcp_and_ip()`** logs opt **114** (override text or **auto** hint). Android may still prefer **HTTPS** probes first; opt **114** does not force **:80** on all OS versions.
 
 ### SoftAP “packet” visibility (app socket layer) (2026-04-09)
 
@@ -291,11 +361,11 @@ Cross-reference for the main fixes we validated in **`esp-ble-provisioning`** (d
 
 ### SoftAP: end-to-end path to PoP (proto-ver → `/prov-session`) — working recipe (2026-04-10)
 
-**Goal:** Phone reaches **`POST /proto-ver`** then **`POST /prov-session`** (sec1 proof-of-possession) on **HTTP :80** to **`192.168.4.1`**, same as Rust / ESP-IDF expectations.
+**Goal:** Phone reaches **`POST /proto-ver`** then **`POST /prov-session`** (sec1 proof-of-possession) on **HTTP :80** to **`192.168.4.1`**, matching the Espressif provisioning client/protocol expectations.
 
 **Stack / config (checklist):**
 
-1. **Zephyr tree:** **`zephyrprojects/zephyr`** with **DHCP option 114** patch ( **`dhcpv4_encode_captive_portal_uri_option()`** in Offer + ACK ). **`prj.conf`:** **`CONFIG_NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL_URI="http://192.168.4.1/generate_204"`** — boot log **`DHCP Offer/ACK include opt114 (RFC8910): …`**.
+1. **Zephyr tree:** active West workspace's **`zephyr/`** checkout with **DHCP option 114** patch ( **`dhcpv4_encode_captive_portal_uri_option()`** in Offer + ACK ). **`prj.conf`:** **`CONFIG_NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL=y`** (optional **`CAPTIVE_PORTAL_URI`** override; we leave it unset for **runtime `http://<server>/generate_204`**). At **`LOG_DBG`**, **`DHCP Offer/ACK include opt114 (RFC8910): …`** (override or **auto** line).
 2. **DHCP:** **`CONFIG_NET_DHCPV4_SERVER_ICMP_PROBE_TIMEOUT=0`** (ESP32 SoftAP ICMP-before-Offer often breaks Discover).
 3. **DNS:** **`CONFIG_NET_DHCPV4_SERVER_OPTION_DNS_ADDRESS="192.168.4.1"`** + app **UDP :53** poisoned resolver (every **A** → **`192.168.4.1`**).
 4. **SoftAP HTTP/DNS routing (APSTA):** **`CONFIG_NET_INTERFACE_NAME=y`**, bind listeners to **`192.168.4.1`**, **`SO_BINDTODEVICE`** with **`net_if_get_name(s_ap, …)`** (e.g. **`wlan1`**, not **`wifi_ap`**).
@@ -336,7 +406,7 @@ Cross-reference for the main fixes we validated in **`esp-ble-provisioning`** (d
 
 **Fix:** **`prov_shutdown_http_client_socket()`**: **`zsock_shutdown`**, then **`atomic_cas`** to **`-1`** and **`zsock_close`** the stolen fd; accept loop uses **`atomic_set`** so only one path closes.
 
-**Android regression (2026-04):** HTTP/1.1 **`204`** + **`Connection: close`** correlated with captive checks flapping / cellular bypass again. **Captive probes** now use **`HTTP/1.0 204`** + **`Content-Length: 0`** only (Rust **`wifi_ap`** parity); extra path substrings **`gen_204`**, **`captiveportal`**, **`networkcheck`**. Preemptive cancel still uses **`prov_shutdown_http_client_socket()`** (not header-dependent).
+**Android regression (2026-04):** HTTP/1.1 **`204`** + **`Connection: close`** correlated with captive checks flapping / cellular bypass again. **Captive probes** now use **`HTTP/1.0 204`** + **`Content-Length: 0`** only; extra path substrings **`gen_204`**, **`captiveportal`**, **`networkcheck`**. Preemptive cancel still uses **`prov_shutdown_http_client_socket()`** (not header-dependent).
 
 ### `CONFIG_ESP_PROV_SESSION_TIMEOUT_SEC` (replaces `_MS`) (2026-04-10)
 
@@ -352,11 +422,11 @@ Cross-reference for the main fixes we validated in **`esp-ble-provisioning`** (d
 
 **DRAM:** Extra static stack (`CONFIG_ESP_PROV_ROUTINE_STACK_SIZE`, default 12 KiB) plus a smaller provisioning workqueue (4 KiB) overflowed **`dram0_0_seg`** by ~2.3 KiB at one point; trimming **`CONFIG_HEAP_MEM_POOL_SIZE`** below the Kconfig **minimum sum** only triggers a CMake warning and gets overridden — see **findings digest** and **`CONFIG_HEAP_MEM_POOL_SIZE=80896`** in **`prj.conf`**. If Wi-Fi scan **`k_malloc`** fails in dense RF, raise heap or lower routine stack with care vs link map.
 
-### BLE `/prov-scan` AP list — align with Rust (cache before GATT) (2026-04-08)
+### BLE `/prov-scan` AP list — cache before GATT (2026-04-08)
 
-**Context:** Rust `ble_prov` never runs Wi‑Fi scan during BLE: `wifi_ap::run` calls `scan_wifi_for_prov()` **before** starting the SoftAP (`wifi_ap.rs`), filling `cache_scan_results`; GATT `handle_prov_scan_write` only reads `cached_scan_results()` and `encode_resp_scan_status` always sends **scan_finished=true** with the cached count. ESP‑IDF instead starts scan from `CmdScanStart` via `wifi_prov_mgr_wifi_scan_start` (`manager.c`).
+**Context:** BLE provisioning is more reliable when Wi‑Fi scan results are already cached before the central starts polling `/prov-scan`. The GATT path can then answer **`scan_finished=true`** with the cached count immediately, instead of monopolising the shared ESP32-S3 radio during an active BLE connection. ESP-IDF's provisioning manager can start scans from `CmdScanStart` via `wifi_prov_mgr_wifi_scan_start()` (`manager.c`), but this Zephyr + ESP32-S3 bring-up needed the cache-first approach for stability.
 
-**Change (Zephyr app):** After `NET_REQUEST_WIFI_AP_ENABLE` succeeds, **`esp_prov_shared_prescan_after_ap()`** blocks until one SAP `NET_REQUEST_WIFI_SCAN` completes (same workqueue path as on-demand). **`CmdScanStart`** skips a new scan when **`s_scan_prewarmed`** is set (matches Rust BLE behaviour). Prescan remains **after** AP up to avoid the historical double-`esp_wifi_start` fault before AP enable.
+**Change (Zephyr app):** After `NET_REQUEST_WIFI_AP_ENABLE` succeeds, **`esp_prov_shared_prescan_after_ap()`** blocks until one SAP `NET_REQUEST_WIFI_SCAN` completes (same workqueue path as on-demand). **`CmdScanStart`** skips a new scan when **`s_scan_prewarmed`** is set. Prescan remains **after** AP up to avoid the historical double-`esp_wifi_start` fault before AP enable.
 
 ### Exclusive SoftAP vs BLE transport (2026-04-08)
 
@@ -384,22 +454,20 @@ Cross-reference for the main fixes we validated in **`esp-ble-provisioning`** (d
 
 ## West and workspace
 
-### `wifi_apsta_mode` sample as a local scratch app (no Zephyr tree edits)
+### `wifi_apsta_mode` sample as a standalone repro app (no Zephyr tree edits)
 
 **Context:** Compare SoftAP + DHCP behaviour with upstream `samples/net/wifi/apsta_mode` without patching Zephyr or passing `EXTRA_CONF_FILE` / `DTC_OVERLAY_FILE` on the command line.
 
-**Test location (canonical):** `zephyrprojects/scratch/wifi_apsta_mode/` — includes `boards/esp32s3_devkitc_procpu.{conf,overlay}` (second `espressif,esp32-wifi` node + `&intc` tweak for S3 DTC). **`CMakeLists.txt` sets default `BOARD` to `esp32s3_devkitc/esp32s3/procpu`** so `west build` from the app directory works without `-b`. **`prj.conf` sets `CONFIG_ESP32_PHY_MAX_TX_POWER=10`** (Kconfig floor is 10 dBm) so the DevKitC has margin vs brownout / coexistence under load; esp-ble-provisioning matches this.
+**Repro app shape:** copy Zephyr's `samples/net/wifi/apsta_mode` into any scratch directory outside the Zephyr tree, then add `boards/esp32s3_devkitc_procpu.{conf,overlay}` (second `espressif,esp32-wifi` node + `&intc` tweak for S3 DTC). Set default `BOARD` to `esp32s3_devkitc/esp32s3/procpu` in the scratch app's **`CMakeLists.txt`** so `west build` from the app directory works without `-b`. Set **`CONFIG_ESP32_PHY_MAX_TX_POWER=10`** in the scratch app's **`prj.conf`** (Kconfig floor is 10 dBm) so the DevKitC has margin vs brownout / coexistence under load; esp-ble-provisioning matches this.
 
 **Build:**
 
 ```powershell
-cd zephyrprojects/scratch/wifi_apsta_mode
+Set-Location <scratch-wifi_apsta_mode-app>
 west build
 ```
 
 **Flash:** `west flash` from that directory after a successful build.
-
-*(A copy may also exist under `esp-ble-provisioning/scratch/` for version control; day-to-day APSTA comparison uses the `zephyrprojects/scratch` tree.)*
 
 ---
 
@@ -475,7 +543,7 @@ Or remove the `build/` directory and build again.
 
 **Cause:** Zephyr does not support build or source paths with spaces.
 
-**Fix:** Move the workspace and app under a path without spaces (for example `C:\Projetos\zephyrprojects`, not `C:\Users\Your Name\...`).
+**Fix:** Move the workspace and app under a path without spaces (for example `<workspace>\zephyrprojects`, not a user profile path containing spaces).
 
 ---
 
@@ -571,11 +639,11 @@ The runner may also honor **`ESPTOOL_PORT`** (see Zephyr `esp32` runner). Try an
 
 **Fix:** Cap Wi‑Fi at PHY init in [`prj.conf`](../prj.conf):
 
-- **`CONFIG_ESP32_PHY_MAX_TX_POWER=10`** — next step down from Rust **11 dBm** (`esp_wifi_set_max_tx_power(40)` would match **40 × 0.25 = 10 dBm**). Zephyr SoC Kconfig only allows **10–20** dBm; use **10** on marginal USB after EXCCAUSE in `wifi` during SoftAP traffic.
+- **`CONFIG_ESP32_PHY_MAX_TX_POWER=10`** — Zephyr SoC Kconfig only allows **10–20** dBm; use the minimum **10 dBm** on marginal USB after EXCCAUSE in `wifi` during SoftAP traffic.
 
 **Update (Zephyr 4.4.0-rc3):** Checked **`zephyr/soc/espressif/common/Kconfig`** — **`ESP32_PHY_MAX_TX_POWER`** is unchanged: **`range 10 20`**, **`default 20`**. No new “lower than 10 dBm” Kconfig in this RC; still cap at **10** in **`prj.conf`** for minimum RF output via OS config.
 
-Scratch / APSTA comparison: **`zephyrprojects/scratch/wifi_apsta_mode/prj.conf`** carries the **same** option so tests match the product app’s RF stress.
+Scratch / APSTA comparison: carry the **same** option in the standalone `wifi_apsta_mode` repro app so tests match this app’s RF stress.
 
 **Note:** On ESP32-S3, **`CONFIG_BT_CTLR_TX_PWR`** does not apply (Espressif uses **`CONFIG_BT_ESP32`**, not the Zephyr BLE Controller). SoC Kconfig **`CONFIG_ESP32_PHY_MAX_TX_POWER`** drives Wi‑Fi PHY init. For **explicit BLE** caps matching that target (ADV/DEFAULT/SCAN + connection handle 0), the app calls **`esp_ble_tx_power_set()`** from the HAL (`esp_bt.h`) after **`bt_enable()`** — see [`esp_prov_ble.c`](../src/esp_prov/esp_prov_ble.c). Power snaps to Espressif’s discrete **3 dB** steps (-24 … +21 dBm). Controller **stack** size: **`CONFIG_ESP32_BT_CONTROLLER_STACK_SIZE`** (`drivers/bluetooth/hci/Kconfig.esp32`).
 
@@ -647,7 +715,7 @@ Scratch / APSTA comparison: **`zephyrprojects/scratch/wifi_apsta_mode/prj.conf`*
 
 ### WiFi provisioning entry point
 
-**Design:** `esp_prov_run()` owns neither reboot nor NVS—same contract as Rust `esp_prov`. **Key 0** long hold is detected in [`src/buttons.c`](../src/buttons.c); `main.c` disables gestures, calls [`esp_prov_run_logged()`](../src/esp_prov/esp_prov_session.c) (Zephyr `LOG_MODULE` `esp_prov_sess`), then `buttons_resync()`. **Stub:** `esp_prov_run` in `esp_prov_stub.c` returns `ESP_PROV_ERR_NOT_IMPLEMENTED` until transports are linked.
+**Design:** `esp_prov_run()` owns neither reboot nor persisted Wi‑Fi storage; it only runs the provisioning transaction and returns a result. **Key 0** long hold is detected in [`src/buttons.c`](../src/buttons.c); `main.c` disables gestures, calls [`esp_prov_run_logged()`](../src/esp_prov/esp_prov_session.c) (Zephyr `LOG_MODULE` `esp_prov_sess`), then `buttons_resync()`. **Stub:** `esp_prov_run` in `esp_prov_stub.c` returns `ESP_PROV_ERR_NOT_IMPLEMENTED` until transports are linked.
 
 ---
 
@@ -719,9 +787,9 @@ Scratch / APSTA comparison: **`zephyrprojects/scratch/wifi_apsta_mode/prj.conf`*
 
 **Root cause (two problems):**
 
-1. **Wrong Protobuf field ordering in `RespScanStatus`.** The previous "fix" placed `scan_finished` at field 2 and `result_count` at field 3. The Rust reference (`protocomm.rs` `encode_resp_scan_status`) and the phone app both expect **field 1 = scan_finished, field 2 = result_count** (no `Status` field at position 1).
+1. **Wrong Protobuf field ordering in `RespScanStatus`.** The previous "fix" placed `scan_finished` at field 2 and `result_count` at field 3. The phone app expects **field 1 = scan_finished, field 2 = result_count** (no `Status` field at position 1).
 
-2. **Wrong architecture: WiFi scan ran during an active BLE connection.** Even with passive scan, the ESP32-S3 ignores the `dwell_time_passive` hint and uses its ~360 ms default per channel. With 14 channels that is ~5 s of radio monopolisation. During that window the phone sends 4–5 more `CmdScanStatus` ATT writes, but all are dropped by the shared radio. After its internal timeout (~5 s) the phone disconnects and shows an empty list. Confirmed by comparing with the Rust reference (`ble_prov.rs` line 364): `cached_scan_results()` — it **never** scans during BLE. The cache is populated before BLE starts, and `encode_resp_scan_status` always returns `{finished=true, count=N}` immediately.
+2. **Wrong architecture: WiFi scan ran during an active BLE connection.** Even with passive scan, the ESP32-S3 ignores the `dwell_time_passive` hint and uses its ~360 ms default per channel. With 14 channels that is ~5 s of radio monopolisation. During that window the phone sends 4–5 more `CmdScanStatus` ATT writes, but all are dropped by the shared radio. After its internal timeout (~5 s) the phone disconnects and shows an empty list. The stable contract is: populate a scan cache before BLE accepts the central, then answer scan-status reads immediately with `{finished=true, count=N}`.
 
 **Fix:**
 
@@ -739,16 +807,16 @@ Scratch / APSTA comparison: **`zephyrprojects/scratch/wifi_apsta_mode/prj.conf`*
 
 **Root cause:** Android evaluates every new WiFi association by probing `connectivitycheck.gstatic.com`. On an isolated SoftAP that name cannot be resolved, so Android marks the network "no internet" and silently routes **all** app traffic through cellular. The provisioning app's HTTP requests to `192.168.4.1` are sent over LTE, never reach the ESP32.
 
-Confirmed by comparing with the Rust reference (`wifi_ap.rs`), which solves this with three cooperating mechanisms:
+The compatible SoftAP path needs three cooperating mechanisms:
 
-1. **DHCP option 6 (DNS server)** — `ap_dhcp_task` sets `dns = [AP_GW]` so Android knows to ask `192.168.4.1` for DNS resolution.
-2. **Minimal DNS server on UDP:53** — `ap_dns_task` responds to every A-record query with `192.168.4.1`, so `connectivitycheck.gstatic.com` resolves to the device.
-3. **HTTP 204 for captive-portal probes** — `ReqKind::CaptiveCheck` → `HTTP/1.0 204 No Content` for `/generate_204`, `/hotspot-detect`, `/ncsi.txt`, etc. Android's connectivity test succeeds → network marked "has internet" → all traffic stays on WiFi.
+1. **DHCP option 6 (DNS server)** — advertise **`192.168.4.1`** so Android knows to ask the device for DNS resolution.
+2. **Minimal DNS server on UDP:53** — respond to every A-record query with **`192.168.4.1`**, so `connectivitycheck.gstatic.com` resolves to the device.
+3. **HTTP 204 for captive-portal probes** — return **`HTTP/1.0 204 No Content`** for `/generate_204`, `/hotspot-detect`, `/ncsi.txt`, etc. Android's connectivity test succeeds → network marked "has internet" → all traffic stays on WiFi.
 
 **Fix:**
 
 - **`prj.conf`:** Added `CONFIG_NET_DHCPV4_SERVER_OPTION_DNS_ADDRESS="192.168.4.1"` — Zephyr's built-in DHCP server encodes option 6 automatically when this Kconfig string is set.
-- **`esp_prov_run.c`:** Added `dns_server_thread` (UDP:53, 2 KB stack) — minimal DNS responder that returns an A-record pointing to `192.168.4.1` for every query, same algorithm as Rust `ap_dns_task`. Added captive-check handler in `http_handle_client` that returns `HTTP/1.0 204 No Content` for Android/iOS/Windows connectivity-probe paths. DNS thread is started alongside the HTTP thread and joined at teardown.
+- **`esp_prov_run.c`:** Added `dns_server_thread` (UDP:53, 2 KB stack) — minimal DNS responder that returns an A-record pointing to `192.168.4.1` for every query. Added captive-check handler in `http_handle_client` that returns `HTTP/1.0 204 No Content` for Android/iOS/Windows connectivity-probe paths. DNS thread is started alongside the HTTP thread and joined at teardown.
 
 ---
 
@@ -760,7 +828,7 @@ Confirmed by comparing with the Rust reference (`wifi_ap.rs`), which solves this
 
 **Fix:** For `CONFIG_ESP32_WIFI_AP_STA_MODE`, register `wifi_esp32_ap_iface_rx` on `WIFI_EVENT_AP_START` and unregister on `WIFI_EVENT_AP_STOP`. Remove register/unregister from STA connect/disconnect (keep `ap_connection_cnt` for bookkeeping only in AP_STA mode).
 
-**Note:** This is a Zephyr driver change (local tree under `zephyrprojects/zephyr`); upstream or a `west` patch should carry the same diff for upgrades.
+**Note:** This is a Zephyr driver change in the active **`zephyr/`** checkout; upstream or a `west` patch should carry the same diff for upgrades.
 
 ---
 
@@ -811,7 +879,7 @@ Confirmed by comparing with the Rust reference (`wifi_ap.rs`), which solves this
 
 **Date:** 2026-04-08
 
-**Symptom:** `zephyrprojects/scratch/wifi_apsta_mode` on ESP32-S3 DevKitC (with `CONFIG_ESP32_PHY_MAX_TX_POWER=10` or `11`): phone associates to `ESP32-AP` but does not get an IPv4; console shows repeated `esp32_wifi: Failed to send packet`. Same behaviour as esp-ble-provisioning SoftAP — **rules out provisioning app logic** as the root cause.
+**Symptom:** Standalone `wifi_apsta_mode` repro app on ESP32-S3 DevKitC (with `CONFIG_ESP32_PHY_MAX_TX_POWER=10` or `11`): phone associates to `ESP32-AP` but does not get an IPv4; console shows repeated `esp32_wifi: Failed to send packet`. Same behaviour as esp-ble-provisioning SoftAP — **rules out provisioning app logic** as the root cause.
 
 **Root cause (bugs in `zephyr/drivers/wifi/esp32/src/esp_wifi_drv.c`, APSTA only):**
 
@@ -827,7 +895,7 @@ Confirmed by comparing with the Rust reference (`wifi_ap.rs`), which solves this
 
 **Carry forward:** Submit upstream or keep a `west`/patch file so updates do not drop the diff.
 
-**Verified (2026-04-08):** After the full driver fix set (SAP/STA state on correct `esp32_wifi_runtime`, `iface_is_sap` TX, AP RX on `AP_START`, scratch `CONFIG_SYSTEM_WORKQUEUE_STACK_SIZE=4096`), **`zephyrprojects/scratch/wifi_apsta_mode`** shows **ESP32-AP** and behaviour matches expectations; provisioning app path unblocked as well.
+**Verified (2026-04-08):** After the full driver fix set (SAP/STA state on correct `esp32_wifi_runtime`, `iface_is_sap` TX, AP RX on `AP_START`, scratch `CONFIG_SYSTEM_WORKQUEUE_STACK_SIZE=4096`), the standalone `wifi_apsta_mode` repro app shows **ESP32-AP** and behaviour matches expectations; provisioning app path unblocked as well.
 
 ---
 
@@ -840,7 +908,7 @@ Confirmed by comparing with the Rust reference (`wifi_ap.rs`), which solves this
 **Fix:**
 
 - **`esp_prov_run.c`:** Moved `esp_prov_shared_prescan()` **before** `net_if_get_wifi_sap()` and all SAP IP/DHCP setup. The scan no longer stomps on an already-configured interface. Event callback registration also moved to after the prescan.
-- **Board conf:** Lowered `CONFIG_ESP32_PHY_MAX_TX_POWER` from 14 to 10 dBm to reduce power draw and RF interference on the shared radio (Rust reference uses 11 dBm via `esp_wifi_set_max_tx_power(44)`).
+- **Board conf:** Lowered `CONFIG_ESP32_PHY_MAX_TX_POWER` from 14 to 10 dBm to reduce power draw and RF interference on the shared radio.
 
 ---
 
@@ -865,11 +933,11 @@ The sample does not run a channel scan before AP; our prescan is an extra step d
 
 BLE worked; SoftAP showed a generic app error. Differences fixed (see `esp_prov_run.c` / `esp_prov_internal.h`):
 
-- **Path matching:** Request line can be `GET /proto-ver?transport=softap HTTP/1.1`. Exact `strcmp(path+1, "proto-ver")` failed → 404. Now `path_matches()` accepts `?query` like Rust `classify()`.
+- **Path matching:** Request line can be `GET /proto-ver?transport=softap HTTP/1.1`. Exact `strcmp(path+1, "proto-ver")` failed → 404. Now `path_matches()` accepts `?query`.
 - **Missing `Content-Length`:** Treated as `clen < 0` → no HTTP response. Empty POST bodies often omit the header; default to `0`.
 - **Case-insensitive `Content-Length`:** Some stacks send `content-length:`.
-- **`proto-ver` body:** Add `"sec_patch_ver":0` to match ESP-IDF `wifi_provisioning` / Rust `PROTO_VER_JSON`. Respond with **`Content-Type: application/octet-stream`** (Rust `send_ok`), not `application/json`.
-- **`/prov-session` errors:** Rust returns 4-byte Sec0 fallback `10 00 52 00` on parse/handshake issues; we previously sent nothing → client error.
+- **`proto-ver` body:** Add `"sec_patch_ver":0` to match ESP-IDF `wifi_provisioning` protocol expectations. Respond with **`Content-Type: application/octet-stream`**, not `application/json`.
+- **`/prov-session` errors:** Return the 4-byte Sec0 fallback `10 00 52 00` on parse/handshake issues; sending nothing produced a client error.
 
 ---
 
@@ -1033,7 +1101,7 @@ The `apsta_mode` sample works because it **never calls `esp_wifi_start()` more t
 
 ### User cancel cooldown vs product_spec (2026-04-14)
 
-**Context:** **`rust-mqtt-dualkey/references/spec/product_spec.md`** states Wi‑Fi provisioning ends on **5 min timeout** or **button 1 pressed (cancel)** — **no** “wait for session ready + cooldown” delay.
+**Context:** The product spec states Wi‑Fi provisioning ends on **5 min timeout** or **button 1 pressed (cancel)** — **no** “wait for session ready + cooldown” delay.
 
 **Direction:** **`prj.conf`** sets **`CONFIG_ESP_PROV_USER_CANCEL_COOLDOWN_MS=0`** ( **`Kconfig` default 0** ). Non-zero remains available **only** as optional debounce for bring-up noise; it **deviates** from the published product behavior.
 
@@ -1148,7 +1216,7 @@ The `apsta_mode` sample works because it **never calls `esp_wifi_start()` more t
 
 **Stack vs “console locked” (2026-04-14):** **`CONFIG_LOG_MODE_IMMEDIATE`** runs **`vfprintf`** on the **caller’s** stack. Deep BT/net/prov paths + **`LOG_INF`** can blow stacks or **smash adjacent memory** before **`STACK_SENTINEL`** trips — in theory corrupting **printk** / USB state while HID still works. Mitigation: raised **`MAIN_STACK_SIZE`**, **`SYSTEM_WORKQUEUE_STACK_SIZE`**, **`PROV_WQ_STACK_SIZE`**, **`console-hb`** stack; optional **`CONFIG_THREAD_STACK_INFO`** + **`CONFIG_INIT_STACKS`** (commented in **`prj.conf`**) for high-water. **DRAM** is then very tight (~**99.7%** dram0) — watch **`k_malloc`** failures. Alternative experiment: **`CONFIG_LOG_MODE_DEFERRED`** (formatting on log thread; different ordering/latency).
 
-### BLE PoP / sec1 — git forensics vs working commits (2026-04-14)
+### BLE PoP / sec1 — compare stable commits before blaming crypto (2026-04-14)
 
 **Context:** Espressif app reports Proof of Possession failure; user recalled BLE prov **used to work** on committed trees.
 
@@ -1514,7 +1582,7 @@ Six log module banners (`esp_prov_run`, `esp_prov_ble`, `esp_prov_sess`, `esp_pr
 
 ## How to use this journal
 
-When you learn something worth keeping—symptom, cause, fix—add a short entry under the right section (or start a new dated subsection for big milestones). Future you (and teammates) will thank you.
+When you learn something worth keeping (symptom, cause, fix), add a short entry under the right section (or start a new dated subsection for big milestones). Write it for someone recreating the project from this repository with AI assistance: include the observed log or behaviour, the local file/config surface, and the reproducible fix. Do not depend on comparisons to material that is not included here.
 
 **Conventions:** Use **###** headings with a **short title** and **(YYYY-MM-DD)** when the entry is time-bound. If a fix **supersedes** an older bullet, add an **Update (YYYY-MM-DD):** line rather than deleting history—unless the old text is actively misleading, then strike through or replace in place and note why.
 

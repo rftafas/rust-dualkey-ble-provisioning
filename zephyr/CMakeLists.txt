@@ -13,9 +13,20 @@ set(DTC_OVERLAY_FILE "${CMAKE_CURRENT_SOURCE_DIR}/app.overlay")
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(dualkey_zephyr)
 
+# Per-theme source folders (see src/README.md for the layout):
+#   src/             -- main.c only
+#   src/application/ -- app coordinator, watchdog, buttons (GPIO), LEDs
+#   src/wifi/        -- Wi-Fi STA, MQTT, operation HTTP UI (NOT provisioning HTTP)
+#   src/bt_hid/      -- BLE HID (HOG service, advertising, connection, dualkey HID)
+#   src/esp_prov/    -- Wi-Fi provisioning (SoftAP HTTP + BLE GATT, sec1, controller)
+# All headers use bare #include "foo.h"; each folder is on the include path so cross-theme
+# includes (e.g. led_app.h from bt_hid) keep working without subfolder prefixes.
 target_include_directories(app PRIVATE
 	${CMAKE_CURRENT_SOURCE_DIR}/src
+	${CMAKE_CURRENT_SOURCE_DIR}/src/application
+	${CMAKE_CURRENT_SOURCE_DIR}/src/wifi
 	${CMAKE_CURRENT_SOURCE_DIR}/src/bt_hid
+	${CMAKE_CURRENT_SOURCE_DIR}/src/esp_prov
 )
 
 # Zephyr 4.4 / Mbed TLS 4 + TF-PSA: esp_prov_sec1.c uses legacy APIs. Public mbedtls/ headers are
@@ -33,18 +44,22 @@ set_source_files_properties(${HOSTAP_ECDH_C} PROPERTIES COMPILE_OPTIONS
 
 target_sources(app PRIVATE
 	src/main.c
-	src/dualkey_wifi_sta.c
-	src/app_coordinator.c
-	src/app_wdt.c
-	src/buttons.c
-	src/led_app.c
-	src/mqtt_settings.c
-	src/dualkey_mqtt.c
-	src/mqtt_http.c
+	# src/application -- app control + GPIO + buttons + LEDs
+	src/application/app_coordinator.c
+	src/application/app_wdt.c
+	src/application/buttons.c
+	src/application/led_app.c
+	# src/wifi -- Wi-Fi STA + MQTT client + operation HTTP UI (NOT provisioning HTTP)
+	src/wifi/dualkey_wifi_sta.c
+	src/wifi/mqtt_settings.c
+	src/wifi/dualkey_mqtt.c
+	src/wifi/mqtt_http.c
+	# src/bt_hid -- BLE HID (operation-mode keyboard service)
 	src/bt_hid/hog_gatt.c
 	src/bt_hid/hog_adv.c
 	src/bt_hid/hog_conn.c
 	src/bt_hid/dualkey_hid.c
+	# src/esp_prov -- Wi-Fi provisioning (SoftAP HTTP + BLE GATT, sec1, controller)
 	src/esp_prov/esp_prov_session.c
 	src/esp_prov/esp_prov_run.c
 	src/esp_prov/prov_controller.c

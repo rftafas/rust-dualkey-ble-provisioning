@@ -7,9 +7,6 @@
 			"path": ".."
 		},
 		{
-			"path": "../../zephyr"
-		},
-		{
 			"path": "../../esp-idf"
 		}
 	]

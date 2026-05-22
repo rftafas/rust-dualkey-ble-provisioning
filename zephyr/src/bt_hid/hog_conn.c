@@ -15,6 +15,7 @@
 
 #include <zephyr/autoconf.h>
 #include <zephyr/bluetooth/bluetooth.h>
+#include <zephyr/bluetooth/addr.h>
 #include <zephyr/bluetooth/conn.h>
 #include <zephyr/bluetooth/hci.h>
 #include <zephyr/kernel.h>
@@ -29,6 +30,9 @@
 #endif
 
 LOG_MODULE_REGISTER(hog_conn);
+
+/* Minimum BT re-pair blue blink before hiding success (was CONFIG_DUALKEY_BT_PAIR_LED_MIN_MS). */
+#define DUALKEY_BT_PAIR_LED_MIN_MS 2000
 
 static struct bt_conn *hid_conn;
 static atomic_t hid_adv_on;
@@ -186,10 +190,18 @@ static struct bt_conn_auth_cb hid_auth_cb = {
 
 static void hid_connected(struct bt_conn *conn, uint8_t err)
 {
+	char peer[BT_ADDR_LE_STR_LEN];
+
+	bt_addr_le_to_str(bt_conn_get_dst(conn), peer, sizeof(peer));
+
 	if (err != 0U) {
-		LOG_WRN("HID connect failed err=0x%02x %s", err, bt_hci_err_to_str(err));
+		LOG_WRN("BT HID: connect failed peer=%s hci_err=0x%02x %s",
+			peer, err, bt_hci_err_to_str(err));
 		return;
 	}
+
+	LOG_INF("BT HID: connected peer=%s", peer);
+
 	if (atomic_get(&hid_suspended)) {
 		/* Do not disconnect: same ACL also carries the Espressif provisioning GATT --
 		 * see journal "BLE prov drops immediately (HCI 0x16)".
@@ -220,7 +232,11 @@ static void hid_connected(struct bt_conn *conn, uint8_t err)
 
 static void hid_disconnected(struct bt_conn *conn, uint8_t reason)
 {
-	ARG_UNUSED(reason);
+	char peer[BT_ADDR_LE_STR_LEN];
+
+	bt_addr_le_to_str(bt_conn_get_dst(conn), peer, sizeof(peer));
+	LOG_INF("BT HID: disconnected peer=%s reason=0x%02x %s",
+		peer, reason, bt_hci_err_to_str(reason));
 
 	if (conn == hid_conn) {
 		bt_conn_unref(hid_conn);
@@ -255,11 +271,11 @@ static void hid_security_changed(struct bt_conn *conn, bt_security_t level, enum
 		if (atomic_get(&pairing_mode)) {
 			(void)settings_save();
 
-#if CONFIG_DUALKEY_BT_PAIR_LED_MIN_MS > 0
+#if DUALKEY_BT_PAIR_LED_MIN_MS > 0
 			{
 				const int64_t now = k_uptime_get();
 				int64_t elapsed = now - s_pairing_mode_since_ms;
-				int64_t wait = (int64_t)CONFIG_DUALKEY_BT_PAIR_LED_MIN_MS - elapsed;
+				int64_t wait = (int64_t)DUALKEY_BT_PAIR_LED_MIN_MS - elapsed;
 
 				if (wait > 0) {
 					(void)k_work_reschedule(&pairing_success_led_off_work, K_MSEC((uint32_t)wait));

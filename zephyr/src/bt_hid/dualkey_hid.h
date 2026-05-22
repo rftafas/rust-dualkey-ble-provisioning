@@ -8,6 +8,7 @@
 #define DUALKEY_HID_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 /**
  * Call after esp_prov_bt_enable(). Registers HID connection callbacks.
@@ -41,12 +42,12 @@ bool dualkey_hid_pairing_mode_active(void);
 /**
  * Periodic poll: while bonded, not connected, not in pairing mode, not suspended,
  * and connectable advertising is off, restart HID advertising. Call from the app
- * coordinator at CONFIG_DUALKEY_CONNECTIVITY_RETRY_INTERVAL_MS cadence.
+ * coordinator with the same retry_interval_ms passed to app_coordinator_init().
  *
  * Independent of Wi-Fi state — does not read STA / IPv4 / association status.
  * Internally throttled by an absolute next-attempt deadline so frequent calls are
  * cheap; only one bt_le_adv_start() per interval at most.
  */
-void dualkey_hid_periodic_ensure_adv(void);
+void dualkey_hid_periodic_ensure_adv(uint32_t retry_interval_ms);
 
 #endif /* DUALKEY_HID_H */

@@ -14,8 +14,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <zephyr/autoconf.h>
 #include <zephyr/kernel.h>
 #include <zephyr/sys/util.h>
+
+BUILD_ASSERT(IS_ENABLED(CONFIG_ESP_PROV_USE_BLE) || IS_ENABLED(CONFIG_ESP_PROV_USE_SOFTAP),
+	     "At least one provisioning transport must be enabled "
+	     "(CONFIG_ESP_PROV_USE_BLE and/or CONFIG_ESP_PROV_USE_SOFTAP)");
 
 /*
  * Core provisioning/session INF lines (started / done / cancel / timeout) always compile;

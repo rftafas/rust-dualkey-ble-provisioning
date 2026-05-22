@@ -13,11 +13,14 @@
 #include "esp_prov_internal.h"
 #include "esp_prov.h"
 
+#include <zephyr/autoconf.h>
+
+#if IS_ENABLED(CONFIG_ESP_PROV_USE_BLE)
+
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
 
-#include <zephyr/autoconf.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
 #include <zephyr/bluetooth/gatt.h>
@@ -741,3 +744,28 @@ int esp_prov_bt_enable(void)
 	atomic_set(&enabled, 1);
 	return 0;
 }
+
+#else /* !CONFIG_ESP_PROV_USE_BLE */
+
+/*
+ * BLE provisioning transport disabled at build time. Provide minimal stubs so that
+ * esp_prov_run.c (and the app coordinator) can call these entry points unconditionally.
+ * The routine still skips the BLE bring-up at runtime when CONFIG_ESP_PROV_USE_BLE=n,
+ * but keeping the symbols means no further #if guards leak into the call sites.
+ */
+
+int esp_prov_ble_start(void)
+{
+	return 0;
+}
+
+void esp_prov_ble_stop(void)
+{
+}
+
+int esp_prov_bt_enable(void)
+{
+	return 0;
+}
+
+#endif /* CONFIG_ESP_PROV_USE_BLE */

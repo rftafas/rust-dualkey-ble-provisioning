@@ -33,6 +33,10 @@
 
 LOG_MODULE_REGISTER(app_coord);
 
+/* Boot STA timing (were CONFIG_DUALKEY_WIFI_BOOT_*). */
+#define DUALKEY_WIFI_BOOT_DELAY_MS       2500U
+#define DUALKEY_WIFI_BOOT_IPV4_TIMEOUT_MS 30000U
+
 #define PROV_WQ_STACK_SIZE 6144
 
 static K_THREAD_STACK_DEFINE(app_coord_stack, CONFIG_DUALKEY_APP_THREAD_STACK_SIZE);
@@ -79,15 +83,15 @@ static void resume_normal_operation(void)
  *
  * While wifi_credentials has a saved profile but the STA does not have a usable
  * IPv4, the coordinator re-issues NET_REQUEST_WIFI_CONNECT_STORED at
- * CONFIG_DUALKEY_CONNECTIVITY_RETRY_INTERVAL_MS cadence. The first attempt is
- * delayed by CONFIG_DUALKEY_WIFI_BOOT_DELAY_MS after boot / after provisioning
+ * s_retry_interval_ms cadence (passed from main.c). The first attempt is
+ * delayed by DUALKEY_WIFI_BOOT_DELAY_MS after boot / after provisioning
  * exits so the radio settles before a join request.
  *
  * - s_wifi_next_attempt_ms: absolute k_uptime_get_32() deadline for the next
  *   connect_saved() call. Advanced only when an attempt actually runs.
  * - s_wifi_ipv4_watch_active / s_wifi_ipv4_watch_start_ms: armed after a
  *   connect_saved() that returned 0; if no IPv4 within
- *   CONFIG_DUALKEY_WIFI_BOOT_IPV4_TIMEOUT_MS, latch the yellow Wi-Fi pixel.
+ *   DUALKEY_WIFI_BOOT_IPV4_TIMEOUT_MS, latch the yellow Wi-Fi pixel.
  * - s_wifi_boot_yellow_latch: same product behavior as before
  *   (connectivity_led_apply still consumes it).
  */
@@ -101,6 +105,9 @@ static bool s_wifi_boot_yellow_latch;
 static bool s_wifi_saved_offline_degraded;
 static uint32_t s_wifi_saved_offline_last_warn_ms;
 
+/** STA reconnect + BLE HID adv-recovery cadence (from main.c app_coordinator_init arg). */
+static uint32_t s_retry_interval_ms;
+
 static void wifi_boot_cancel(void)
 {
 	/*
@@ -108,7 +115,7 @@ static void wifi_boot_cancel(void)
 	 * Defer the next STA join attempt by the boot delay so the stack settles after provisioning
 	 * exits, and clear the IPv4 watch + yellow latch (LED policy is owned elsewhere).
 	 */
-	s_wifi_next_attempt_ms = k_uptime_get_32() + (uint32_t)CONFIG_DUALKEY_WIFI_BOOT_DELAY_MS;
+	s_wifi_next_attempt_ms = k_uptime_get_32() + DUALKEY_WIFI_BOOT_DELAY_MS;
 	s_wifi_ipv4_watch_active = false;
 	s_wifi_boot_yellow_latch = false;
 }
@@ -171,7 +178,7 @@ static void connectivity_saved_not_online_warn(void)
 	if (!s_wifi_saved_offline_degraded ||
 	    (now - s_wifi_saved_offline_last_warn_ms >= 60000U)) {
 		LOG_WRN("Wi-Fi: saved credentials but not connected to AP (retrying every %u ms)",
-			(unsigned int)CONFIG_DUALKEY_CONNECTIVITY_RETRY_INTERVAL_MS);
+			(unsigned int)s_retry_interval_ms);
 		s_wifi_saved_offline_last_warn_ms = now;
 	}
 	s_wifi_saved_offline_degraded = true;
@@ -181,8 +188,7 @@ static void connectivity_saved_not_online_warn(void)
  * Wi-Fi STA offline poll: independent of BLE. Eligibility = saved credentials and !IPv4.
  *
  * Runs every coordinator iteration. Throttled by s_wifi_next_attempt_ms so an actual
- * NET_REQUEST_WIFI_CONNECT_STORED is issued at most once per
- * CONFIG_DUALKEY_CONNECTIVITY_RETRY_INTERVAL_MS while offline.
+ * NET_REQUEST_WIFI_CONNECT_STORED is issued at most once per s_retry_interval_ms while offline.
  */
 static void wifi_sta_offline_poll(void)
 {
@@ -207,7 +213,7 @@ static void wifi_sta_offline_poll(void)
 
 	/* IPv4 watch armed by a previous rc==0: latch yellow if DHCP never appeared. */
 	if (s_wifi_ipv4_watch_active &&
-	    (now - s_wifi_ipv4_watch_start_ms) >= (uint32_t)CONFIG_DUALKEY_WIFI_BOOT_IPV4_TIMEOUT_MS) {
+	    (now - s_wifi_ipv4_watch_start_ms) >= DUALKEY_WIFI_BOOT_IPV4_TIMEOUT_MS) {
 		s_wifi_boot_yellow_latch = true;
 		s_wifi_ipv4_watch_active = false;
 	}
@@ -233,7 +239,7 @@ static void wifi_sta_offline_poll(void)
 		int brc = dualkey_wifi_sta_connect_saved();
 
 		LOG_INF("Wi-Fi: STA connect requested -- re-check in %u ms",
-			(unsigned int)CONFIG_DUALKEY_CONNECTIVITY_RETRY_INTERVAL_MS);
+			(unsigned int)s_retry_interval_ms);
 		if (brc == 0) {
 			LOG_DBG("connect_saved accepted (rc=0; awaiting NET_EVENT_WIFI_CONNECT_RESULT, "
 				"next attempt only fires if no IPv4)");
@@ -249,7 +255,7 @@ static void wifi_sta_offline_poll(void)
 		}
 	}
 
-	s_wifi_next_attempt_ms = now + (uint32_t)CONFIG_DUALKEY_CONNECTIVITY_RETRY_INTERVAL_MS;
+	s_wifi_next_attempt_ms = now + s_retry_interval_ms;
 }
 
 bool app_provisioning_is_busy(void)
@@ -528,7 +534,7 @@ static void app_coordinator_iteration(void)
 	 */
 	if (!app_provisioning_is_busy() && !dualkey_hid_pairing_mode_active()) {
 		wifi_sta_offline_poll();
-		dualkey_hid_periodic_ensure_adv();
+		dualkey_hid_periodic_ensure_adv(s_retry_interval_ms);
 		dualkey_wifi_sta_try_log_post_prov_ipv4_once();
 		connectivity_saved_not_online_warn();
 		connectivity_led_apply();
@@ -552,8 +558,10 @@ static void app_coordinator_task(void *p1, void *p2, void *p3)
 	}
 }
 
-void app_coordinator_init(void)
+void app_coordinator_init(uint32_t retry_interval_ms)
 {
+	s_retry_interval_ms = retry_interval_ms;
+
 	k_work_queue_start(&prov_wq, prov_wq_stack, K_THREAD_STACK_SIZEOF(prov_wq_stack),
 			   K_PRIO_PREEMPT(10), NULL);
 	k_work_init(&prov_work, prov_work_handler);
@@ -565,9 +573,9 @@ void app_coordinator_init(void)
 
 	/*
 	 * First STA join attempt is delayed by the boot settle window; subsequent retries
-	 * use CONFIG_DUALKEY_CONNECTIVITY_RETRY_INTERVAL_MS while offline.
+	 * use s_retry_interval_ms while offline.
 	 */
-	s_wifi_next_attempt_ms = k_uptime_get_32() + (uint32_t)CONFIG_DUALKEY_WIFI_BOOT_DELAY_MS;
+	s_wifi_next_attempt_ms = k_uptime_get_32() + DUALKEY_WIFI_BOOT_DELAY_MS;
 	s_wifi_ipv4_watch_active = false;
 	s_wifi_boot_yellow_latch = false;
 

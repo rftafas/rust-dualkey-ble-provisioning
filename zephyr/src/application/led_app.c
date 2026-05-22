@@ -20,6 +20,9 @@
 
 LOG_MODULE_REGISTER(led_app);
 
+/* Blue blink half-period for provisioning / BT pairing modals (was DUALKEY_LED_BLINK_MS). */
+#define DUALKEY_LED_BLINK_MS 250
+
 #if IS_ENABLED(CONFIG_DUALKEY_LED_COMMAND_TRACE)
 #define LED_CMD_TRACE(...) LOG_DBG(__VA_ARGS__)
 #else
@@ -78,7 +81,7 @@ static void blink_fn(struct k_work *work)
 	ARG_UNUSED(work);
 
 	s_blue_phase = !s_blue_phase;
-	(void)k_work_reschedule(&s_blink_work, K_MSEC(CONFIG_DUALKEY_LED_BLINK_MS));
+	(void)k_work_reschedule(&s_blink_work, K_MSEC(DUALKEY_LED_BLINK_MS));
 	/* Intentionally do not call render() here: blink_fn runs on the system workqueue, and
 	 * render() irq_lock()s around SPI/WS2812 -- that contended with BLE host work on the
 	 * same queue and correlated with connect/disconnect churn during SoftAP+BLE prov.
@@ -179,9 +182,9 @@ void dualkey_led_set_provisioning(bool active)
 	s_prov_modal = active;
 	if (active) {
 		s_blue_phase = true;
-		(void)k_work_reschedule(&s_blink_work, K_MSEC(CONFIG_DUALKEY_LED_BLINK_MS));
+		(void)k_work_reschedule(&s_blink_work, K_MSEC(DUALKEY_LED_BLINK_MS));
 	} else if (s_bt_pair_modal) {
-		(void)k_work_reschedule(&s_blink_work, K_MSEC(CONFIG_DUALKEY_LED_BLINK_MS));
+		(void)k_work_reschedule(&s_blink_work, K_MSEC(DUALKEY_LED_BLINK_MS));
 	} else {
 		(void)k_work_cancel_delayable(&s_blink_work);
 	}
@@ -227,9 +230,9 @@ void dualkey_led_set_bt_pairing(bool active)
 	s_bt_pair_modal = active;
 	if (active) {
 		s_blue_phase = true;
-		(void)k_work_reschedule(&s_blink_work, K_MSEC(CONFIG_DUALKEY_LED_BLINK_MS));
+		(void)k_work_reschedule(&s_blink_work, K_MSEC(DUALKEY_LED_BLINK_MS));
 	} else if (s_prov_modal) {
-		(void)k_work_reschedule(&s_blink_work, K_MSEC(CONFIG_DUALKEY_LED_BLINK_MS));
+		(void)k_work_reschedule(&s_blink_work, K_MSEC(DUALKEY_LED_BLINK_MS));
 	} else {
 		(void)k_work_cancel_delayable(&s_blink_work);
 	}

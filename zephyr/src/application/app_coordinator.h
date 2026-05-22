@@ -11,6 +11,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "buttons.h"
 
@@ -19,8 +20,10 @@ bool app_provisioning_is_busy(void);
 /**
  * Start provisioning work queue and the app coordinator thread (policy loop:
  * buttons, boot Wi-Fi, connectivity LED). Does not block.
+ *
+ * @param retry_interval_ms Periodic STA reconnect + BLE HID adv-recovery cadence (main.c owns value).
  */
-void app_coordinator_init(void);
+void app_coordinator_init(uint32_t retry_interval_ms);
 
 /**
  * Wi-Fi provisioning -- single product contract (controller / UI -> LED -> stack API):
