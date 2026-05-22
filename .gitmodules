@@ -1,0 +1,3 @@
+[submodule "zephyr/modules/esp-provisioning"]
+	path = zephyr/modules/esp-provisioning
+	url = git@github.com:rftafas/esp-provisioning-zephyr.git

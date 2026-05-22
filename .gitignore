@@ -35,3 +35,6 @@ venv/
 
 # Reference translation of ESP-IDF provisioning (not part of build)
 sources/
+
+# Zephyr west metadata (local checkout)
+zephyr/.west/
