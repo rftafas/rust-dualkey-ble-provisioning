@@ -1,7 +1,12 @@
 {
     "folders": [
         {
-            "path": "."
+            "path": ".",
+            "name": "DualKey"
+        },
+        {
+            "path": "../zephyrprojects",
+            "name": "Zephyr workspace"
         }
     ],
     "settings": {
@@ -20,7 +25,7 @@
                 "type": "shell",
                 "command": "cargo build",
                 "options": {
-                    "cwd": "${workspaceFolder}/rust"
+                    "cwd": "${workspaceFolder:DualKey}/rust"
                 },
                 "group": {
                     "kind": "build",
@@ -32,8 +37,25 @@
                 "type": "shell",
                 "command": "cargo build --release",
                 "options": {
-                    "cwd": "${workspaceFolder}/rust"
+                    "cwd": "${workspaceFolder:DualKey}/rust"
                 }
+            },
+            {
+                "label": "zephyr: west update",
+                "type": "shell",
+                "command": "west update",
+                "options": {
+                    "cwd": "${env:ZEPHYRPROJECTS}"
+                }
+            },
+            {
+                "label": "zephyr: build",
+                "type": "shell",
+                "command": "west build -b esp32s3_devkitc/esp32s3/procpu -p always .",
+                "options": {
+                    "cwd": "${env:ZEPHYRPROJECTS}/dualkey-provisioning/zephyr"
+                },
+                "group": "build"
             }
         ]
     }
