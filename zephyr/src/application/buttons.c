@@ -52,9 +52,6 @@ static atomic_t s_prov_irq_last_pins = ATOMIC_INIT(0);
 static uint32_t s_prov_irq_log_last_ms;
 
 static struct gpio_callback s_prov_cancel_cb;
-#if !IS_ENABLED(CONFIG_BUTTONS_IGNORE_KEY2)
-static struct gpio_callback s_prov_cancel_cb_sw1;
-#endif
 
 static struct k_work s_prov_irq_log_work;
 
@@ -102,9 +99,6 @@ static void prov_cancel_gpio_cb(const struct device *port, struct gpio_callback 
 #else /* !CONFIG_BUTTONS_DEBUG_GPIO_IRQ */
 
 static struct gpio_callback s_prov_cancel_cb;
-#if !IS_ENABLED(CONFIG_BUTTONS_IGNORE_KEY2)
-static struct gpio_callback s_prov_cancel_cb_sw1;
-#endif
 
 static void prov_cancel_gpio_cb(const struct device *port, struct gpio_callback *cb,
 				gpio_port_pins_t pins)
@@ -281,46 +275,18 @@ int buttons_init(void)
 		k_work_init(&s_prov_irq_log_work, prov_irq_log_work_fn);
 #endif
 
-#if IS_ENABLED(CONFIG_BUTTONS_IGNORE_KEY2)
+		/* Product spec: provisioning cancel is button 1 (sw0) short press only. */
 		gpio_init_callback(&s_prov_cancel_cb, prov_cancel_gpio_cb, BIT(sw0.pin));
 		err = gpio_add_callback(sw0.port, &s_prov_cancel_cb);
 		if (err != 0) {
 			LOG_ERR("gpio_add_callback sw0: %d", err);
 			return err;
 		}
-#else
-		if (sw0.port == sw1.port) {
-			gpio_init_callback(&s_prov_cancel_cb, prov_cancel_gpio_cb,
-					   BIT(sw0.pin) | BIT(sw1.pin));
-			err = gpio_add_callback(sw0.port, &s_prov_cancel_cb);
-		} else {
-			gpio_init_callback(&s_prov_cancel_cb, prov_cancel_gpio_cb, BIT(sw0.pin));
-			gpio_init_callback(&s_prov_cancel_cb_sw1, prov_cancel_gpio_cb, BIT(sw1.pin));
-			err = gpio_add_callback(sw0.port, &s_prov_cancel_cb);
-			if (err == 0) {
-				err = gpio_add_callback(sw1.port, &s_prov_cancel_cb_sw1);
-			}
-		}
-		if (err != 0) {
-			LOG_ERR("gpio_add_callback: %d", err);
-			return err;
-		}
-#endif
-		/* Physical falling edge: pull-up + active-low (DT) -> press drives the pin low.
-		 * Prefer this over GPIO_INT_EDGE_TO_ACTIVE: logical "active" edge on ESP32 gpio
-		 * + ACTIVE_LOW has been unreliable for firing the ISR on some builds.
-		 */
 		if (gpio_pin_interrupt_configure_dt(&sw0, GPIO_INT_EDGE_FALLING) != 0) {
 			LOG_ERR("gpio irq sw0");
 			return -EIO;
 		}
-#if !IS_ENABLED(CONFIG_BUTTONS_IGNORE_KEY2)
-		if (gpio_pin_interrupt_configure_dt(&sw1, GPIO_INT_EDGE_FALLING) != 0) {
-			LOG_ERR("gpio irq sw1");
-			return -EIO;
-		}
-#endif
-		LOG_INF("buttons: IRQ prov-cancel on GPIO falling edge (BOOT=key1); esp_prov_cancel_isr");
+		LOG_INF("buttons: IRQ prov-cancel on sw0 (button 1); esp_prov_cancel_isr");
 	}
 #endif
 

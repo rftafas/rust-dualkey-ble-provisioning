@@ -55,5 +55,6 @@ target_sources(app PRIVATE
 	src/bt_hid/hog_gatt.c
 	src/bt_hid/hog_adv.c
 	src/bt_hid/hog_conn.c
+	src/bt_hid/hog_identity.c
 	src/bt_hid/dualkey_hid.c
 )

@@ -161,7 +161,7 @@ static int respond_form(int cfd, const struct dualkey_mqtt_config *cfg, bool sav
 			 "<label>Client ID<br/><input name=\"client\" value=\"%s\"/></label>"
 			 "<label><input type=\"checkbox\" name=\"tls\" value=\"1\" %s/> TLS (not implemented)</label>"
 			 "<p><button type=\"submit\">Save</button></p></form>"
-			 "<p><small>Topics: dualkey/button/{0,1}/action (PRESS), dualkey/led/{0,1}/state (ON/OFF)</small></p>"
+			 "<p><small>Topics: dualkey/button/{1,2}/action (PRESS), dualkey/led/{1,2}/state (ON/OFF), dualkey/led/{1,2}/rgb (R,G,B)</small></p>"
 			 "</body></html>",
 			 eh, portbuf, eu, ep, ec, cfg->tls ? "checked" : "");
 		return send_str(cfd, hdr);

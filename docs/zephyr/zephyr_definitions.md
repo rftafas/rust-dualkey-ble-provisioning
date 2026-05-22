@@ -29,6 +29,17 @@ SSID/BLE name **`PROV_DualKey`** (`CONFIG_ESP_PROV_SOFTAP_SSID`).
 
 **MQTT:** Zephyr MQTT client; config from NVS (set via config page). Reconnect when WiFi is restored. Messages **dropped** (not queued) when WiFi or broker unavailable.
 
+**MQTT topics (1-based keys, HA):**
+
+```text
+dualkey/button/1/action   PRESS   (button 1)
+dualkey/button/2/action   PRESS   (button 2)
+dualkey/led/1/state       ON/OFF  (retain)
+dualkey/led/2/state       ON/OFF  (retain)
+dualkey/led/1/rgb         R,G,B   (subscribe, HA Light)
+dualkey/led/2/rgb         R,G,B
+```
+
 ---
 
 ## Logging (serial / integrator)
@@ -58,14 +69,18 @@ Board: **`esp32s3_devkitc/esp32s3/procpu`** with [`zephyr/app.overlay`](../../ze
 
 ## Alignment with common product spec
 
-The [common product spec](../spec/product_spec.md) is **Rust-authoritative** where stacks differ. Track Zephyr gaps here until firmware matches.
+Summary after 2026-05-22 alignment (baseline: [product spec](../spec/product_spec.md)). **Hardware validation on DualKey is still pending** — build-only verification so far.
 
-| Area | Common spec (target) | Current Zephyr | Alignment |
-|------|----------------------|----------------|-----------|
-| Status LED hue | Combined table — both pixels same hue from live Wi‑Fi IPv4 + HID | Per-pixel Wi‑Fi vs BT hues in `led_app.c` | **Align Zephyr to common** |
-| MQTT HA model | [MQTT Button](https://www.home-assistant.io/integrations/button.mqtt/) + [MQTT Light](https://www.home-assistant.io/integrations/light.mqtt/) | Automation trigger + binary_sensor topics | **Align Zephyr to common** |
-| LED auto-off | 1 min from last toggle | Removed in firmware (see [journal.md](journal.md)) | **Restore or re-implement** |
-| Factory reset | Clears Wi‑Fi + BLE bond | Also clears MQTT settings subtree | **Extend common or narrow Zephyr** — decide when aligning |
+| Area | Status |
+|------|--------|
+| Status LED combined hue | **Aligned** — `connectivity_status_rgb()` + `dualkey_led_set_status_hue()` |
+| Provisioning reboot | **Aligned** — `sys_reboot()` on all prov exit paths |
+| BT re-pair new address | **Aligned** — `hog_identity.c` + settings |
+| Prov cancel button 1 only | **Aligned** — sw0 / key 0 only |
+| LED auto-off 1 min | **Aligned** — `CONFIG_DUALKEY_LED_AUTO_OFF_MS` |
+| MQTT HA Button + Light | **Aligned** — topics, retain, rgb subscribe |
+| Factory reset scope | **Aligned** — Wi‑Fi + BLE bond only (MQTT settings kept) |
+| MQTT TLS | **Gap (v1)** — stored in settings; connect skipped if enabled |
 
 ---
 
@@ -73,6 +88,7 @@ The [common product spec](../spec/product_spec.md) is **Rust-authoritative** whe
 
 | Resource | Link |
 |----------|------|
+| Product spec (baseline) | [product_spec.md](../spec/product_spec.md) |
 | Zephyr Getting Started | [docs](https://docs.zephyrproject.org/latest/develop/getting_started/index.html) |
 | Zephyr boards (Espressif) | [docs](https://docs.zephyrproject.org/latest/boards/index.html#vendor-espressif) |
 | esp-provisioning module manual | [`zephyr/modules/esp-provisioning/references/component.md`](../../zephyr/modules/esp-provisioning/references/component.md) |

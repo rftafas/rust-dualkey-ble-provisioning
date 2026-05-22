@@ -19,6 +19,7 @@
 #include "app_wdt.h"
 #include "buttons.h"
 #include "bt_hid/dualkey_hid.h"
+#include "bt_hid/hog_identity.h"
 #include "led_app.h"
 #include "mqtt_settings.h"
 
@@ -57,6 +58,10 @@ int main(void)
 				LOG_WRN("settings_load failed: %d", err);
 			}
 #endif
+			err = dualkey_hid_identity_init();
+			if (err != 0) {
+				LOG_WRN("BT identity init failed: %d", err);
+			}
 			dualkey_hid_init();
 		}
 	}

@@ -30,7 +30,6 @@
 #include "esp_prov.h"
 #include "led_app.h"
 #include "mqtt_http.h"
-#include "mqtt_settings.h"
 
 LOG_MODULE_REGISTER(app_coord);
 
@@ -122,43 +121,93 @@ static void wifi_boot_cancel(void)
 }
 
 /**
- * Read Wi-Fi + HID state and command strip base colors (led_app does not query the stack).
+ * Product spec combined status hue from live Wi-Fi IPv4 + BLE HID link (not NVS alone).
  */
+static void connectivity_status_rgb(uint8_t *r, uint8_t *g, uint8_t *b)
+{
+	const bool wifi_ipv4 = dualkey_wifi_sta_ipv4_ready();
+	const bool hid = dualkey_hid_is_connected();
+
+	if (wifi_ipv4) {
+		s_wifi_boot_yellow_latch = false;
+	}
+
+	if (wifi_ipv4 && hid) {
+		*r = 0U;
+		*g = 80U;
+		*b = 0U;
+	} else if (wifi_ipv4) {
+		*r = 80U;
+		*g = 40U;
+		*b = 0U;
+	} else if (hid) {
+		*r = 80U;
+		*g = 80U;
+		*b = 0U;
+	} else {
+		*r = 80U;
+		*g = 0U;
+		*b = 0U;
+	}
+}
+
 static void connectivity_led_apply(void)
 {
-	uint8_t rw, gw, bw, rb, gb, bb;
+	uint8_t r, g, b;
 
-	if (dualkey_wifi_sta_ipv4_ready()) {
-		rw = 0U;
-		gw = 80U;
-		bw = 0U;
-		s_wifi_boot_yellow_latch = false;
-	} else if (s_wifi_boot_yellow_latch || dualkey_wifi_sta_associated()) {
-		rw = 80U;
-		gw = 80U;
-		bw = 0U;
-	} else {
-		rw = 80U;
-		gw = 0U;
-		bw = 0U;
-	}
-
-	if (dualkey_hid_is_connected()) {
-		rb = 0U;
-		gb = 80U;
-		bb = 0U;
-	} else if (dualkey_hid_is_bonded()) {
-		rb = 80U;
-		gb = 80U;
-		bb = 0U;
-	} else {
-		rb = 80U;
-		gb = 0U;
-		bb = 0U;
-	}
-
-	dualkey_led_set_connectivity_pixels(rw, gw, bw, rb, gb, bb);
+	connectivity_status_rgb(&r, &g, &b);
+	dualkey_led_set_status_hue(r, g, b);
 }
+
+#if CONFIG_DUALKEY_LED_AUTO_OFF_MS > 0
+struct auto_off_ctx {
+	struct k_work_delayable work;
+	uint8_t key_idx;
+};
+
+static struct auto_off_ctx s_auto_off[2];
+
+static void auto_off_work_fn(struct k_work *work)
+{
+	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+	struct auto_off_ctx *ctx = CONTAINER_OF(dwork, struct auto_off_ctx, work);
+	uint8_t key_idx = ctx->key_idx;
+
+	if (key_idx > 1U) {
+		return;
+	}
+	if (!dualkey_led_logical_get(key_idx)) {
+		return;
+	}
+	dualkey_led_set_key_logical(key_idx, false);
+	dualkey_mqtt_publish_led(key_idx, false);
+}
+
+static void auto_off_arm(uint8_t key_idx)
+{
+	if (key_idx > 1U) {
+		return;
+	}
+	(void)k_work_reschedule(&s_auto_off[key_idx].work, K_MSEC(CONFIG_DUALKEY_LED_AUTO_OFF_MS));
+}
+
+static void auto_off_init(void)
+{
+	for (uint8_t i = 0U; i < 2U; i++) {
+		s_auto_off[i].key_idx = i;
+		k_work_init_delayable(&s_auto_off[i].work, auto_off_work_fn);
+	}
+}
+#else
+static void auto_off_arm(uint8_t key_idx)
+{
+	ARG_UNUSED(key_idx);
+}
+
+static void auto_off_init(void)
+{
+}
+#endif
 
 static void connectivity_saved_not_online_warn(void)
 {
@@ -272,13 +321,12 @@ static void factory_reset_and_reboot(void)
 		LOG_WRN("Factory reset: esp_wifi_restore() -> %d", (int)w);
 	}
 #if defined(DUALKEY_APP_LIFECYCLE_LOG)
-	LOG_INF("Factory reset -- clearing WiFi/MQTT/bonds, rebooting");
+	LOG_INF("Factory reset — clearing WiFi + bonds, rebooting");
 #endif
-	dualkey_mqtt_settings_factory_reset();
 	(void)wifi_credentials_delete_all();
 	(void)bt_unpair(BT_ID_DEFAULT, BT_ADDR_LE_ANY);
 	(void)settings_save();
-	LOG_WRN("Factory reset: WiFi + MQTT + BLE bonds cleared -- rebooting");
+	LOG_WRN("Factory reset: WiFi + BLE bonds cleared — rebooting");
 	sys_reboot(SYS_REBOOT_COLD);
 }
 
@@ -328,19 +376,15 @@ void app_coordinator_on_provisioning_finished(int esp_prov_result)
 	(void)esp_prov_result;
 
 	dualkey_led_set_provisioning(false);
-
-	/* Provisioning has fully torn down its BLE GATT + adv; reclaim BT for HID. */
-	dualkey_hid_resume_after_provisioning();
+	atomic_set(&s_prov_session_active, 0);
 
 	/*
-	 * Re-arm operation services. Each thread self-gates on STA IPv4 / settings, so a
-	 * restart while STA is still down is harmless -- the worker just idles until ready.
+	 * Product spec: provisioning always reboots on exit (success, timeout, cancel).
+	 * SoftAP/BLE stack resources are not fully reclaimable in-process.
 	 */
-	if (!dualkey_hid_pairing_mode_active()) {
-		resume_normal_operation();
-	}
-	atomic_set(&s_prov_session_active, 0);
-	buttons_resync();
+	LOG_INF("Provisioning session ended — rebooting");
+	k_sleep(K_MSEC(150));
+	sys_reboot(SYS_REBOOT_COLD);
 }
 
 static void prov_work_handler(struct k_work *work)
@@ -377,6 +421,7 @@ static void policy_key_short_press(uint8_t key_idx)
 
 	dualkey_mqtt_publish_press(key_idx);
 	dualkey_mqtt_publish_led(key_idx, dualkey_led_logical_get(key_idx));
+	auto_off_arm(key_idx);
 }
 
 static void handle_button_events(button_event_t *events, size_t n_ev)
@@ -462,8 +507,9 @@ static void handle_button_events(button_event_t *events, size_t n_ev)
 			break;
 		case BUTTON_EV_PRESS_EDGE_1:
 			if (app_provisioning_is_busy()) {
-				LOG_INF("Cancel: short press key 1 (provisioning active)");
-				esp_prov_cancel();
+				LOG_DBG("Short press key 2 ignored during Wi-Fi provisioning "
+					"(cancel is button 1 only)");
+				break;
 			} else {
 				if (dualkey_hid_pairing_mode_active()) {
 					LOG_INF("Cancelling BT pairing -- short press key 1");
@@ -556,6 +602,7 @@ void app_coordinator_init(uint32_t retry_interval_ms)
 	k_work_queue_start(&prov_wq, prov_wq_stack, K_THREAD_STACK_SIZEOF(prov_wq_stack),
 			   K_PRIO_PREEMPT(10), NULL);
 	k_work_init(&prov_work, prov_work_handler);
+	auto_off_init();
 
 	k_thread_create(&app_coord_thread, app_coord_stack,
 			K_THREAD_STACK_SIZEOF(app_coord_stack), app_coordinator_task, NULL, NULL, NULL,

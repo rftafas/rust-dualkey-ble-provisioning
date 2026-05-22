@@ -5,9 +5,11 @@
 #include "dualkey_mqtt.h"
 
 #include "app_hooks.h"
+#include "led_app.h"
 #include "mqtt_settings.h"
 
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <zephyr/autoconf.h>
@@ -32,10 +34,12 @@ LOG_MODULE_REGISTER(dualkey_mqtt);
 /** Wall-clock ms for Zephyr DNS resolver (dns_get_addr_info). */
 #define BROKER_DNS_TIMEOUT_MS 5000
 
-#define TOPIC_BTN0 "dualkey/button/0/action"
-#define TOPIC_BTN1 "dualkey/button/1/action"
-#define TOPIC_LED0 "dualkey/led/0/state"
-#define TOPIC_LED1 "dualkey/led/1/state"
+#define TOPIC_BTN0 "dualkey/button/1/action"
+#define TOPIC_BTN1 "dualkey/button/2/action"
+#define TOPIC_LED0 "dualkey/led/1/state"
+#define TOPIC_LED1 "dualkey/led/2/state"
+#define TOPIC_RGB0 "dualkey/led/1/rgb"
+#define TOPIC_RGB1 "dualkey/led/2/rgb"
 
 enum pub_kind {
 	PUB_KIND_PRESS = 0,
@@ -64,6 +68,18 @@ static struct mqtt_utf8 s_user_name_obj;
 static struct mqtt_utf8 s_password_obj;
 
 static volatile bool s_connected;
+static volatile bool s_rgb_subscribed;
+
+static const struct mqtt_topic s_rgb_topics[] = {
+	{ .topic = { .utf8 = (uint8_t *)TOPIC_RGB0, .size = sizeof(TOPIC_RGB0) - 1U } },
+	{ .topic = { .utf8 = (uint8_t *)TOPIC_RGB1, .size = sizeof(TOPIC_RGB1) - 1U } },
+};
+
+static const struct mqtt_subscription_list s_rgb_sub_list = {
+	.list = (struct mqtt_topic *)s_rgb_topics,
+	.list_count = ARRAY_SIZE(s_rgb_topics),
+	.message_id = 1U,
+};
 
 static K_THREAD_STACK_DEFINE(s_mqtt_stack, DUALKEY_MQTT_THREAD_STACK_SIZE);
 static struct k_thread s_mqtt_thread;
@@ -119,6 +135,94 @@ static int wait_poll(int timeout_ms)
 	return zsock_poll(s_pfd, s_nfds, timeout_ms);
 }
 
+static int parse_rgb_payload(const char *payload, size_t len, uint8_t *r, uint8_t *g, uint8_t *b)
+{
+	unsigned int rv, gv, bv;
+	char tmp[48];
+
+	if (len >= sizeof(tmp)) {
+		return -EINVAL;
+	}
+	memcpy(tmp, payload, len);
+	tmp[len] = '\0';
+
+	if (sscanf(tmp, "%u,%u,%u", &rv, &gv, &bv) != 3) {
+		return -EINVAL;
+	}
+	if (rv > 255U || gv > 255U || bv > 255U) {
+		return -EINVAL;
+	}
+	*r = (uint8_t)rv;
+	*g = (uint8_t)gv;
+	*b = (uint8_t)bv;
+	return 0;
+}
+
+static int rgb_topic_key_idx(const struct mqtt_topic *topic)
+{
+	if (topic->topic.size == sizeof(TOPIC_RGB0) - 1U &&
+	    memcmp(topic->topic.utf8, TOPIC_RGB0, topic->topic.size) == 0) {
+		return 0;
+	}
+	if (topic->topic.size == sizeof(TOPIC_RGB1) - 1U &&
+	    memcmp(topic->topic.utf8, TOPIC_RGB1, topic->topic.size) == 0) {
+		return 1;
+	}
+	return -1;
+}
+
+static void handle_rgb_publish(struct mqtt_client *const client,
+			       const struct mqtt_publish_param *pub)
+{
+	char payload[48];
+	uint8_t r, g, b;
+	int key_idx;
+	int n;
+
+	if (pub->message.payload.len >= sizeof(payload)) {
+		LOG_WRN("MQTT rgb payload too long");
+		return;
+	}
+
+	n = mqtt_read_publish_payload(client, payload, pub->message.payload.len);
+	if (n < 0) {
+		LOG_WRN("mqtt_read_publish_payload: %d", n);
+		return;
+	}
+
+	key_idx = rgb_topic_key_idx(&pub->message.topic);
+	if (key_idx < 0) {
+		return;
+	}
+
+	if (parse_rgb_payload(payload, (size_t)n, &r, &g, &b) != 0) {
+		LOG_WRN("MQTT rgb parse failed key=%d", key_idx);
+		return;
+	}
+
+	dualkey_led_set_key_color((uint8_t)key_idx, r, g, b);
+	LOG_INF("MQTT rgb key=%d -> %u,%u,%u", key_idx, (unsigned int)r, (unsigned int)g,
+		(unsigned int)b);
+}
+
+static int mqtt_subscribe_rgb(struct mqtt_client *client)
+{
+	int err;
+
+	if (s_rgb_subscribed) {
+		return 0;
+	}
+
+	err = mqtt_subscribe(client, &s_rgb_sub_list);
+	if (err != 0) {
+		LOG_WRN("mqtt_subscribe rgb: %d", err);
+		return err;
+	}
+	s_rgb_subscribed = true;
+	LOG_INF("MQTT subscribed HA Light rgb topics");
+	return 0;
+}
+
 static void mqtt_evt(struct mqtt_client *const client, const struct mqtt_evt *evt)
 {
 	ARG_UNUSED(client);
@@ -133,9 +237,18 @@ static void mqtt_evt(struct mqtt_client *const client, const struct mqtt_evt *ev
 		s_connected = true;
 		LOG_INF("MQTT connected");
 		break;
+	case MQTT_EVT_SUBACK:
+		if (evt->result != 0) {
+			LOG_WRN("MQTT SUBACK err %d", evt->result);
+		}
+		break;
+	case MQTT_EVT_PUBLISH:
+		handle_rgb_publish(client, &evt->param.publish);
+		break;
 	case MQTT_EVT_DISCONNECT:
 		LOG_INF("MQTT disconnected (result=%d)", evt->result);
 		s_connected = false;
+		s_rgb_subscribed = false;
 		clear_fds();
 		break;
 	default:
@@ -366,6 +479,8 @@ static int connect_broker(void)
 		return -ETIMEDOUT;
 	}
 
+	(void)mqtt_subscribe_rgb(&s_client);
+
 	return 0;
 }
 
@@ -375,6 +490,7 @@ static void disconnect_broker(void)
 		(void)mqtt_abort(&s_client);
 	}
 	s_connected = false;
+	s_rgb_subscribed = false;
 	clear_fds();
 }
 

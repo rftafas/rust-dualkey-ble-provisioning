@@ -11,6 +11,7 @@
 #include "hog_adv.h"
 #include "hog_conn.h"
 #include "hog_gatt.h"
+#include "hog_identity.h"
 #include "led_app.h"
 
 #include <string.h>
@@ -147,6 +148,7 @@ void dualkey_bt_repair_start(void)
 	hog_stop_adv_and_disconnect();
 
 	(void)bt_unpair(BT_ID_DEFAULT, BT_ADDR_LE_ANY);
+	(void)dualkey_hid_identity_rotate();
 	(void)settings_save();
 
 	hog_set_pairing_mode(true);

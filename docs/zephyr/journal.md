@@ -2,6 +2,20 @@
 
 Reproduction notebook for this Zephyr firmware: problems we hit, what caused them, and how we fixed them. It is written so someone can rebuild the project from the public sources, docs, patches, and logs without needing access to earlier unavailable implementations. Keep entries grounded in observable symptoms, local files, public platform behaviour, or protocol requirements.
 
+## 2026-05-22 — zephyr-spec-audit
+
+**Problem:** Spec-alignment build failed on Zephyr 4.4 API drift in new MQTT subscribe and BT identity code.
+
+| Attempt | Result | Notes |
+|---------|--------|-------|
+| `mqtt_subscription_list.count` | FAILED | Zephyr 4.4 uses `list_count` |
+| `bt_id_reset()` + `bt_id_create()` | FAILED | Use `bt_id_reset(BT_ID_DEFAULT, &addr, NULL)` |
+| Rebuild after fixes | WORKED | `west build` exit 0 |
+
+**Outcome:** Spec audit firmware changes compile; **hardware validation on DualKey not run yet** (manual test per product spec still required).
+
+---
+
 ## Documentation map
 
 | Topic | Where to read |

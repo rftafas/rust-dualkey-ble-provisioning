@@ -125,13 +125,21 @@ config DUALKEY_LED_COMMAND_TRACE
 	  Turn off here if you want Debug without LED trace.
 
 config DUALKEY_LOG_LED_CONNECTIVITY_EACH_FRAME
-	bool "Log every connectivity_pixels at INFO (Wi-Fi vs LED correlation)"
+	bool "Log every connectivity status hue at INFO"
 	depends on LOG
 	default n
 	help
-	  Logs **dualkey_led_set_connectivity_pixels** on every coordinator tick (~50 ms)
-	  at LOG_INF with full Wi‑Fi/BT RGB. Enable to align timestamps with
-	  **Configuring Wi-Fi:** lines; very noisy — disable after debugging.
+	  Logs **dualkey_led_set_status_hue** on every coordinator tick (~50 ms)
+	  at LOG_INF. Enable to align timestamps with **Configuring Wi-Fi:** lines;
+	  very noisy — disable after debugging.
+
+config DUALKEY_LED_AUTO_OFF_MS
+	int "Auto-off delay per key LED after toggle (ms, 0=disabled)"
+	default 60000
+	range 0 600000
+	help
+	  Per product spec: after this interval from the last toggle, if a key LED is
+	  logically ON, turn it OFF and publish MQTT OFF. Any toggle resets the timer.
 
 endmenu
 

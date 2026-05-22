@@ -23,7 +23,7 @@ extern "C" {
 /** Suggested main-loop sleep / poll period (ms). */
 #define BUTTONS_POLL_MS 50U
 
-/** Short press key 0 or key 1 while provisioning is running: esp_prov_cancel() from main thread.
+/** Short press key 0 (button 1) while provisioning: esp_prov_cancel() from main thread.
  *  Long-hold: key 0 alone -> WiFi provisioning; key 1 alone -> BT re-pair; both -> factory reset.
  *  During BT re-pair: short press key 1 -> cancel re-pair (same outcome as second long-hold key 1).
  *  GPIO/fault ISR: esp_prov_cancel_isr() only (no socket calls in ISR). */

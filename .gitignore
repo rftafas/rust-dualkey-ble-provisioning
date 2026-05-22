@@ -22,6 +22,7 @@ Thumbs.db
 *.elf
 *.bin
 *.map
+build/
 
 # Python (scripts in tools/ or similar)
 __pycache__/
