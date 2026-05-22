@@ -11,7 +11,7 @@
 #include <stdint.h>
 
 /**
- * Call after esp_prov_bt_enable(). Registers HID connection callbacks.
+ * Call after bt_enable() and settings_load() (see main.c). Registers HID connection callbacks.
  * Connectable advertising starts only when a bond exists or BT re-pair mode is active
  * (otherwise the radio stays quiet to save power until the user starts re-pair).
  */

@@ -30,13 +30,13 @@ void app_coordinator_init(uint32_t retry_interval_ms);
  *
  * 1. **Start** (e.g. long-hold key 0): call **app_coordinator_on_provisioning_started()**
  *    so the strip shows provisioning (blue blink) and **app_provisioning_is_busy()** is true.
- * 2. **Run** the blocking API on the provisioning workqueue: **esp_prov_run_logged()** only
- *    (it wraps **esp_prov_run()**; returns when the session completes, hits wall-clock timeout,
- *    or is cancelled).
+ * 2. **Run** the blocking API on the provisioning workqueue: **dualkey_esp_prov_session_run()**
+ *    only (calls **esp_prov_run()** then product save / deferred STA; returns when the session
+ *    completes, hits wall-clock timeout, or is cancelled).
  * 3. **End**: **app_coordinator_on_provisioning_finished(esp_prov_result)** -- clears the
  *    provisioning modal for **every** terminal outcome (success, timeout, cancel, error).
  *
- * Do not call **esp_prov_run_logged()** without that start/finish pairing; do not turn the
+ * Do not call **dualkey_esp_prov_session_run()** without that start/finish pairing; do not turn the
  * provisioning LED on/off elsewhere for this flow.
  */
 void app_coordinator_on_provisioning_started(void);

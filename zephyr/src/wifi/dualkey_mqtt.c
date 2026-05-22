@@ -24,6 +24,11 @@
 
 LOG_MODULE_REGISTER(dualkey_mqtt);
 
+/* MQTT worker RAM / stack (were CONFIG_DUALKEY_MQTT_* in Kconfig). */
+#define DUALKEY_MQTT_RX_TX_BUF           256
+#define DUALKEY_MQTT_THREAD_STACK_SIZE   6144
+#define DUALKEY_MQTT_PUB_QUEUE_DEPTH     8
+
 /** Wall-clock ms for Zephyr DNS resolver (dns_get_addr_info). */
 #define BROKER_DNS_TIMEOUT_MS 5000
 
@@ -44,30 +49,30 @@ struct pub_msg {
 	uint8_t pad;
 };
 
-static uint8_t s_rx[CONFIG_DUALKEY_MQTT_RX_TX_BUF];
-static uint8_t s_tx[CONFIG_DUALKEY_MQTT_RX_TX_BUF];
+static uint8_t s_rx[DUALKEY_MQTT_RX_TX_BUF];
+static uint8_t s_tx[DUALKEY_MQTT_RX_TX_BUF];
 
 static struct mqtt_client s_client;
 static struct sockaddr_storage s_broker;
 static struct zsock_pollfd s_pfd[1];
 static int s_nfds;
 
-static uint8_t s_user_utf8[CONFIG_DUALKEY_MQTT_USER_MAX];
-static uint8_t s_pass_utf8[CONFIG_DUALKEY_MQTT_PASS_MAX];
-static uint8_t s_client_id_utf8[CONFIG_DUALKEY_MQTT_CLIENT_ID_MAX];
+static uint8_t s_user_utf8[DUALKEY_MQTT_USER_MAX];
+static uint8_t s_pass_utf8[DUALKEY_MQTT_PASS_MAX];
+static uint8_t s_client_id_utf8[DUALKEY_MQTT_CLIENT_ID_MAX];
 static struct mqtt_utf8 s_user_name_obj;
 static struct mqtt_utf8 s_password_obj;
 
 static volatile bool s_connected;
 
-static K_THREAD_STACK_DEFINE(s_mqtt_stack, CONFIG_DUALKEY_MQTT_THREAD_STACK_SIZE);
+static K_THREAD_STACK_DEFINE(s_mqtt_stack, DUALKEY_MQTT_THREAD_STACK_SIZE);
 static struct k_thread s_mqtt_thread;
 /** 0 = thread not running, 1 = thread running. CAS-guarded by start/stop. */
 static atomic_t s_running;
 /** Set by _stop() to ask the worker to exit; cleared by _start() before re-creating thread. */
 static atomic_t s_stop_req;
 
-K_MSGQ_DEFINE(s_pubq, sizeof(struct pub_msg), CONFIG_DUALKEY_MQTT_PUB_QUEUE_DEPTH, 4);
+K_MSGQ_DEFINE(s_pubq, sizeof(struct pub_msg), DUALKEY_MQTT_PUB_QUEUE_DEPTH, 4);
 
 static const char *topic_for_button(uint8_t k)
 {

@@ -10,7 +10,7 @@
 
 #include <stdbool.h>
 
-#include "esp_prov/esp_prov.h"
+#include "esp_prov.h"
 
 bool dualkey_wifi_sta_has_saved_credentials(void);
 /** True when STA has a non-link-local IPv4 (any addr state, e.g. DHCP tentative). */

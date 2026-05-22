@@ -10,7 +10,7 @@ Application options live in the repo root **`Kconfig`** (included by the build).
 
 | Menu | What it controls |
 |------|------------------|
-| **Wi‑Fi provisioning (Espressif protocomm)** | Session timeout (**`ESP_PROV_SESSION_TIMEOUT_SEC`**), optional BLE idle-after-disconnect (**`ESP_PROV_BLE_IDLE_AFTER_DISCONNECT_SEC`**), cancel cooldown (**`ESP_PROV_USER_CANCEL_COOLDOWN_MS`**), HTTP **Connection: close** after `/proto-ver` (**`ESP_PROV_HTTP_CLOSE_AFTER_PROTO_VER`**), worker stack sizes, and **Provisioning diagnostics** (**`ESP_PROV_DIAG_LEVEL`**: Off / Debug milestones / Extended PDU summaries / Packet sniffing with hex — **do not enable packet level on production builds that may log credentials**). Derived symbols (**`ESP_PROV_DEVELOPER_TRANSPORT`**, **`ESP_PROV_SOFTAP_NET_HEX`**, etc.) follow the chosen diagnostics level. |
+| **Wi‑Fi provisioning (Espressif protocomm)** | Module menu (**`CONFIG_ESP_PROVISIONING`**, **`CONFIG_ESP_PROV_*`**): session timeout, BLE idle-after-disconnect, HTTP **Connection: close** after `/proto-ver`, worker stack sizes, diagnostics tier. Normative API/Kconfig: [`modules/esp-provisioning/references/component.md`](modules/esp-provisioning/references/component.md). Product **`prj.conf`** overrides (e.g. 5 min timeout, idle disconnect off). |
 | **SoftAP IPv4 (provisioning)** | SoftAP address, netmask, and DHCP pool base — keep consistent with **`prj.conf`** DHCP/captive-portal options. |
 | **Physical buttons** | Second key ignored on bare dev kits (**`BUTTONS_IGNORE_KEY2`**), GPIO IRQ cancel during provisioning (**`BUTTONS_IRQ_PROV_CANCEL`**), debounce (**`BUTTONS_DEBOUNCE_MS`**), optional IRQ debug. |
 | **Hardware watchdog (SoC MWDT)** | **`APP_HW_WATCHDOG`** and feed interval / timeout (**`APP_HW_WATCHDOG_*`**). |
@@ -57,7 +57,8 @@ WS2812 is driven via **SPI** (`worldsemi,ws2812-spi` in the overlay). During Wi�
 | Document | Description |
 |----------|-------------|
 | [`references/product_spec.md`](references/product_spec.md) | Full product behavior, buttons/LEDs, MQTT, hardware |
-| [`references/provisioning.md`](references/provisioning.md) | Protocomm / SoftAP / BLE implementation notes |
+| [`modules/esp-provisioning/references/component.md`](modules/esp-provisioning/references/component.md) | Provisioning module — API, Kconfig, protocol |
+| [`modules/esp-provisioning/references/journal.md`](modules/esp-provisioning/references/journal.md) | Provisioning module — debugging notes |
 | [`references/env_setup.md`](references/env_setup.md) | Environment setup (Windows-oriented) |
 | [`references/journal.md`](references/journal.md) | Bring-up journal and fixes |
 

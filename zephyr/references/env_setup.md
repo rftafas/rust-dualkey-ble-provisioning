@@ -2,7 +2,7 @@
 
 Use this as a checklist. Commands shown for **PowerShell** on Windows; adapt paths for Linux or macOS.
 
-Firmware sources live under [`../src/`](../src/). Product behavior and provisioning protocol are described in [product_spec.md](product_spec.md) and [provisioning.md](provisioning.md).
+Firmware sources live under [`../src/`](../src/). Product behavior: [product_spec.md](product_spec.md). Provisioning module: [`../modules/esp-provisioning/references/component.md`](../modules/esp-provisioning/references/component.md).
 
 ## 0. Follow Zephyr’s Getting Started
 
@@ -120,4 +120,4 @@ Or use the board-specific `west` options documented for your hardware.
 
 See **[journal.md](journal.md)**—our lab notebook for problems, causes, and fixes (workspace, build, devicetree overlays, Windows `esptool.py` / `PATHEXT`, serial port, UART vs bring-up `prj.conf`, SDK paths, and whatever we discover next).
 
-For protocol and WiFi/BLE behavior while debugging, see [provisioning.md](provisioning.md) and [product_spec.md](product_spec.md).
+For protocol and WiFi/BLE behavior while debugging, see [product_spec.md](product_spec.md) and [`../modules/esp-provisioning/references/journal.md`](../modules/esp-provisioning/references/journal.md).

@@ -10,12 +10,11 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#include <zephyr/autoconf.h>
-
-#define DUALKEY_MQTT_HOST_MAX       CONFIG_DUALKEY_MQTT_HOST_MAX
-#define DUALKEY_MQTT_USER_MAX       CONFIG_DUALKEY_MQTT_USER_MAX
-#define DUALKEY_MQTT_PASS_MAX       CONFIG_DUALKEY_MQTT_PASS_MAX
-#define DUALKEY_MQTT_CLIENT_ID_MAX  CONFIG_DUALKEY_MQTT_CLIENT_ID_MAX
+/* NVS-backed string field sizes (were CONFIG_DUALKEY_MQTT_*_MAX in Kconfig). */
+#define DUALKEY_MQTT_HOST_MAX       64
+#define DUALKEY_MQTT_USER_MAX       32
+#define DUALKEY_MQTT_PASS_MAX       64
+#define DUALKEY_MQTT_CLIENT_ID_MAX  32
 
 struct dualkey_mqtt_config {
 	char host[DUALKEY_MQTT_HOST_MAX];

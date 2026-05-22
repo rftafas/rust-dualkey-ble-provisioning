@@ -25,8 +25,9 @@
 #include "bt_hid/dualkey_hid.h"
 #include "bt_hid/hog_conn.h"
 #include "dualkey_mqtt.h"
+#include "dualkey_esp_prov_session.h"
 #include "dualkey_wifi_sta.h"
-#include "esp_prov/esp_prov.h"
+#include "esp_prov.h"
 #include "led_app.h"
 #include "mqtt_http.h"
 #include "mqtt_settings.h"
@@ -45,7 +46,7 @@ static struct k_thread app_coord_thread;
 static K_THREAD_STACK_DEFINE(prov_wq_stack, PROV_WQ_STACK_SIZE);
 static struct k_work_q prov_wq;
 static struct k_work prov_work;
-/** Set with provisioning LED for the whole UI/API session (start -> esp_prov_run_logged returns). */
+/** Set with provisioning LED for the whole UI/API session (start -> dualkey_esp_prov_session_run returns). */
 static atomic_t s_prov_session_active;
 /** Edge-detect BT re-pair so we stop/start operation services across all exit paths. */
 static bool s_pairing_active_prev;
@@ -349,7 +350,7 @@ static void prov_work_handler(struct k_work *work)
 	ARG_UNUSED(work);
 
 	/* LED + session flag were set before submit; only the blocking API runs here. */
-	result = esp_prov_run_logged();
+	result = dualkey_esp_prov_session_run();
 #if IS_ENABLED(CONFIG_BUTTONS_IRQ_PROV_CANCEL)
 	buttons_provisioning_active_set(false);
 #endif
@@ -441,13 +442,8 @@ static void handle_button_events(button_event_t *events, size_t n_ev)
 			break;
 		case BUTTON_EV_PRESS_EDGE_0:
 			if (app_provisioning_is_busy()) {
-				if (esp_prov_user_cancel_may_run()) {
-					LOG_INF("Cancel: short press key 0 (provisioning active)");
-					esp_prov_cancel();
-				} else {
-					LOG_INF("Cancel: ignored -- wait for session ready + cooldown "
-						"(see \"Provisioning session ready\" log)");
-				}
+				LOG_INF("Cancel: short press key 0 (provisioning active)");
+				esp_prov_cancel();
 				break;
 			}
 			if (!long_press_btn0) {
@@ -466,13 +462,8 @@ static void handle_button_events(button_event_t *events, size_t n_ev)
 			break;
 		case BUTTON_EV_PRESS_EDGE_1:
 			if (app_provisioning_is_busy()) {
-				if (esp_prov_user_cancel_may_run()) {
-					LOG_INF("Cancel: short press key 1 (provisioning active)");
-					esp_prov_cancel();
-				} else {
-					LOG_INF("Cancel: ignored -- wait for session ready + cooldown "
-						"(see \"Provisioning session ready\" log)");
-				}
+				LOG_INF("Cancel: short press key 1 (provisioning active)");
+				esp_prov_cancel();
 			} else {
 				if (dualkey_hid_pairing_mode_active()) {
 					LOG_INF("Cancelling BT pairing -- short press key 1");

@@ -88,7 +88,9 @@ Entering provisioning does not wipe stored config.
 
 ## Provisioning
 
-The device gets WiFi credentials from the **Espressif ESP BLE Provisioning** app using **SoftAP and/or BLE** transport (same protocol). There is no custom provisioning webpage for WiFi credentials. Protocol is Espressif **protocomm** (sec1 + WiFi config protobuf) over **HTTP POST** to the device’s SoftAP and/or **GATT** writes on the BLE provisioning service. Implementation details: [provisioning.md](provisioning.md).
+The device gets WiFi credentials from the **Espressif ESP BLE Provisioning** app using **SoftAP and/or BLE** transport (same protocol). There is no custom provisioning webpage for WiFi credentials. Protocol is Espressif **protocomm** (sec1 + WiFi config protobuf) over **HTTP POST** to the device’s SoftAP and/or **GATT** writes on the BLE provisioning service. Protocol and module integration:
+[`modules/esp-provisioning/references/component.md`](../modules/esp-provisioning/references/component.md).
+Lab notes: [`modules/esp-provisioning/references/journal.md`](../modules/esp-provisioning/references/journal.md).
 
 ### Using the app (SoftAP or BLE)
 
@@ -242,9 +244,20 @@ When the device is **connected by Bluetooth to a computer** and **not in provisi
 ## Software
 
 - **Stack**: **Zephyr RTOS**; application code under [`../src/`](../src/). Wi‑Fi (STA + SoftAP for provisioning), **Bluetooth LE** (provisioning GATT + HID), **MQTT** client (Zephyr networking), **HTTP** server for the MQTT config page, **settings** or NVS-like storage for credentials and MQTT options.
-- **Provisioning**: Espressif **protocomm** over **SoftAP + HTTP** and **BLE GATT** concurrently (see [provisioning.md](provisioning.md)). SSID and BLE name **`PROV_DualKey`**. Protocol: sec1 (Curve25519 + AES-256-CTR), WiFi config + scan protobuf. Phone app: **ESP BLE Provisioning** (**SoftAP** or **BLE** transport). Implementation is **Zephyr-native** under [`../src/esp_prov/`](../src/esp_prov/); applications include only **`esp_prov/esp_prov.h`** (Kconfig-tunable timeouts and worker stack).
+- **Provisioning**: Espressif **protocomm** over **SoftAP + HTTP** and **BLE GATT** concurrently (user flow and reboot policy in [Operating modes](#operating-modes) and [Provisioning](#provisioning) above). SSID/BLE name **`PROV_DualKey`** (`CONFIG_ESP_PROV_SOFTAP_SSID`). **Module** (protocol, API, Kconfig, SoftAP sequence): [`../modules/esp-provisioning/references/component.md`](../modules/esp-provisioning/references/component.md). **DualKey app**: [`../src/dualkey_esp_prov_session.c`](../src/dualkey_esp_prov_session.c) wraps **`esp_prov_run()`** (credential save + deferred STA); [`../src/application/app_coordinator.c`](../src/application/app_coordinator.c) quiesces MQTT/HID and runs provisioning on a workqueue; cancel via buttons/coordinator (**`esp_prov_cancel()`** / **`esp_prov_cancel_isr()`**), debounced in **`buttons.c`** (see module journal *Cancel API*).
 - **MQTT**: Zephyr MQTT client; config from NVS (set via config page). Reconnect to broker when WiFi is restored after disconnect. When WiFi or the broker is unavailable, key press and LED state MQTT messages are **dropped** (not queued) until connected.
-- **Logging (serial / integrator)** — Severity follows **audience**: **ERR** = hard failures (consumer escalation); **WRN** = field attention (e.g. starting provisioning, saved Wi‑Fi profile but not on AP, factory reset); **INF** = integrator timeline (provisioning transport/session milestones, post‑join IPv4 summary); **DBG** = developer detail (HTTP per-request, packet traces, key/LED trace when enabled). **Per-subsystem compile levels** use `CONFIG_DUALKEY_LOG_LEVEL_*` (see [provisioning.md](provisioning.md) — Subsystems); **`CONFIG_LOG_MAX_LEVEL`** must cover the highest chosen level. **`DUALKEY_APP_LOG_LEVEL`** only toggles optional *content* (e.g. key-press / lifecycle strings), not those numeric levels.
+- **Logging (serial / integrator)** — Severity follows **audience**: **ERR** = hard failures (consumer escalation); **WRN** = field attention (e.g. starting provisioning, saved Wi‑Fi profile but not on AP, factory reset); **INF** = integrator timeline (provisioning transport/session milestones via module **`esp_prov_session`**, post‑join IPv4 summary); **DBG** = developer detail (HTTP per-request, packet traces, key/LED trace when enabled). **Per-subsystem compile levels** (`CONFIG_DUALKEY_LOG_LEVEL_*`):
+
+  | Subsystem | Kconfig | Typical sources |
+  |-----------|---------|-----------------|
+  | Provisioning | `CONFIG_ESP_PROV_LOG_LEVEL` | `modules/esp-provisioning/src/*`, `dualkey_esp_prov_session.c` |
+  | Pairing | `DUALKEY_LOG_LEVEL_PAIRING` | `hog_conn.c` |
+  | MQTT + config HTTP | `DUALKEY_LOG_LEVEL_MQTT` | `dualkey_mqtt.c`, `mqtt_http.c`, `mqtt_settings.c` |
+  | BLE HID | `DUALKEY_LOG_LEVEL_BLE_HID` | `hog_gatt.c`, `hog_adv.c`, `dualkey_hid.c` |
+  | App controller | `DUALKEY_LOG_LEVEL_APP_CONTROLLER` | `main.c`, `app_coordinator.c`, `dualkey_wifi_sta.c` |
+  | Platform | `DUALKEY_LOG_LEVEL_PLATFORM` | `buttons.c`, `led_app.c`, `app_wdt.c` |
+
+  **`CONFIG_LOG_MAX_LEVEL`** must be ≥ the highest level in use. **`DUALKEY_APP_LOG_LEVEL`** only toggles optional *content* (e.g. key-press / lifecycle strings), not those numeric levels.
 - **Environment**: See [env_setup.md](env_setup.md) for west, Zephyr SDK, and build/flash.
 
 ---
@@ -270,6 +283,7 @@ When the device is **connected by Bluetooth to a computer** and **not in provisi
 | Home Assistant automation — MQTT trigger | [docs](https://www.home-assistant.io/docs/automation/trigger/#mqtt-trigger) |
 | Zephyr Getting Started | [docs](https://docs.zephyrproject.org/latest/develop/getting_started/index.html) |
 | Zephyr boards (Espressif) | [docs](https://docs.zephyrproject.org/latest/boards/index.html#vendor-espressif) |
+| esp-provisioning module manual | [`../modules/esp-provisioning/references/component.md`](../modules/esp-provisioning/references/component.md) |
 
 ---
 

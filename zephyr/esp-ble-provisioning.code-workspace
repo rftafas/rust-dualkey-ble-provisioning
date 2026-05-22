@@ -1,12 +1,19 @@
 {
 	"folders": [
 		{
+			"name": "esp-dualkey-zephyr",
 			"path": "."
 		},
 		{
+			"name": "esp-provisioning",
+			"path": "../esp-provisioning"
+		},
+		{
+			"name": "zephyrprojects",
 			"path": ".."
 		},
 		{
+			"name": "esp-idf",
 			"path": "../../esp-idf"
 		}
 	]

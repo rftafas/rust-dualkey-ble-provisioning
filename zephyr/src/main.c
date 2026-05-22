@@ -7,6 +7,7 @@
 #include <zephyr/autoconf.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/kernel.h>
+#include <zephyr/settings/settings.h>
 #include <stdint.h>
 
 #define DUALKEY_CONNECTIVITY_RETRY_INTERVAL_MS 3000U
@@ -18,7 +19,6 @@
 #include "app_wdt.h"
 #include "buttons.h"
 #include "bt_hid/dualkey_hid.h"
-#include "esp_prov/esp_prov.h"
 #include "led_app.h"
 #include "mqtt_settings.h"
 
@@ -45,17 +45,25 @@ int main(void)
 		LOG_WRN("MQTT settings init failed");
 	}
 
-	if (esp_prov_bt_enable() != 0) {
-		LOG_ERR("Bluetooth enable failed");
-	} else {
-		dualkey_hid_init();
+	{
+		int err = bt_enable(NULL);
+
+		if (err != 0) {
+			LOG_ERR("Bluetooth enable failed: %d", err);
+		} else {
+#if IS_ENABLED(CONFIG_SETTINGS)
+			err = settings_load();
+			if (err != 0) {
+				LOG_WRN("settings_load failed: %d", err);
+			}
+#endif
+			dualkey_hid_init();
+		}
 	}
 
 	buttons_resync();
 
-#if IS_ENABLED(CONFIG_DUALKEY_APP_LOG_DEBUG)
-	LOG_INF("main: init done (console alive)");
-#endif
+	LOG_DBG("main: init done (console alive)");
 
 	/*
 	 * Policy thread: boot STA join from wifi_credentials, buttons, provisioning, LED.

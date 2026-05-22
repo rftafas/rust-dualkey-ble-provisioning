@@ -51,7 +51,7 @@ int buttons_init(void);
 /**
  * Mark whether Wi-Fi provisioning (esp_prov_run) is active -- used by GPIO IRQ cancel
  * when CONFIG_BUTTONS_IRQ_PROV_CANCEL is enabled. Call from the provisioning worker
- * around esp_prov_run_logged(): true before, false after. No-op when IRQ cancel is off.
+ * around dualkey_esp_prov_session_run(): true before, false after. No-op when IRQ cancel is off.
  */
 void buttons_provisioning_active_set(bool active);
 

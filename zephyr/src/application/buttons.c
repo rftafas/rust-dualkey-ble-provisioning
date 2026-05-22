@@ -19,7 +19,7 @@
 #include <zephyr/sys/util.h>
 
 #if IS_ENABLED(CONFIG_BUTTONS_IRQ_PROV_CANCEL)
-#include "esp_prov/esp_prov.h"
+#include "esp_prov.h"
 #endif
 
 LOG_MODULE_REGISTER(buttons);
@@ -97,12 +97,6 @@ static void prov_cancel_gpio_cb(const struct device *port, struct gpio_callback 
 	if (atomic_get(&s_prov_active) == 0) {
 		return;
 	}
-	/* Same gate as main-thread short press: noise / chatter on BOOT can fire dozens of
-	 * edges during SoftAP bring-up -- each would call esp_prov_cancel_isr() without this.
-	 */
-	if (!esp_prov_user_cancel_may_run()) {
-		return;
-	}
 	esp_prov_cancel_isr();
 }
 #else /* !CONFIG_BUTTONS_DEBUG_GPIO_IRQ */
@@ -120,9 +114,6 @@ static void prov_cancel_gpio_cb(const struct device *port, struct gpio_callback 
 	ARG_UNUSED(pins);
 
 	if (atomic_get(&s_prov_active) == 0) {
-		return;
-	}
-	if (!esp_prov_user_cancel_may_run()) {
 		return;
 	}
 	esp_prov_cancel_isr();
