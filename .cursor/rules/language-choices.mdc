@@ -1,9 +1,9 @@
 ---
 description: Language choices for application vs scripts
-globs: rust/app/**/*
+globs: rust/**/*
 ---
 
 # Language choices
 
-- **Application**: Rust only. The firmware in `rust/app/` is a no_std Rust crate; do not add application logic in other languages.
+- **Application**: Rust only. The firmware in `rust/` is a no_std Rust crate; do not add application logic in other languages.
 - **Scripts**: Prefer **Python** whenever a script is needed (build helpers, flash/monitor wrappers, codegen, CI, etc.). Use shell/PowerShell only when Python is not a reasonable option (e.g. one-liner env setup).

@@ -27,7 +27,7 @@ This document describes the **workflow** to get a working no_std Rust firmware o
 - **Workflow:**
   1. Create a new folder for the project.
   2. Add a VS Code/Cursor workspace file (e.g. `my-project.code-workspace`) that includes the app folder or the project root, so the IDE uses that folder as the workspace.
-  3. Put this kickstart document in the workspace folder (e.g. `rust/app/rust-espressif-ai-starter-prompt.md` or `docs/rust/`).
+  3. Put this kickstart document in the workspace folder (e.g. `docs/rust/rust-espressif-ai-starter-prompt.md`).
   4. Open the workspace and ask the AI: *"Follow the rust-kickstart-with-ai.md to scaffold and set up this ESP32 Rust project."*
 - **Paths:** All paths in this doc are relative to the **workspace location** (the folder opened as the workspace), wherever it is.
 
@@ -238,10 +238,10 @@ espup install
 
 ## Build, flash, and monitor
 
-From **`rust/app`**:
+From **`rust`**:
 
 ```
-cd rust/app
+cd rust
 cargo build
 cargo run
 ```

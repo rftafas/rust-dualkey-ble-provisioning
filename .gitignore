@@ -1,5 +1,6 @@
-# Rust / Cargo (root-level target if building from root)
-/target/
+# Rust / Cargo build output (any crate path)
+**/target/
+*.pdb
 /scratch/
 
 # IDE / editor

@@ -3,5 +3,38 @@
         {
             "path": "."
         }
-    ]
+    ],
+    "settings": {
+        "rust-analyzer.linkedProjects": ["rust/Cargo.toml"]
+    },
+    "extensions": {
+        "recommendations": [
+            "rust-lang.rust-analyzer"
+        ]
+    },
+    "tasks": {
+        "version": "2.0.0",
+        "tasks": [
+            {
+                "label": "rust: build",
+                "type": "shell",
+                "command": "cargo build",
+                "options": {
+                    "cwd": "${workspaceFolder}/rust"
+                },
+                "group": {
+                    "kind": "build",
+                    "isDefault": true
+                }
+            },
+            {
+                "label": "rust: build (release)",
+                "type": "shell",
+                "command": "cargo build --release",
+                "options": {
+                    "cwd": "${workspaceFolder}/rust"
+                }
+            }
+        ]
+    }
 }

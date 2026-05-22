@@ -2,6 +2,8 @@
 
 Firmware for the **M5 Dual Key** (ESP32-S3): two keys with WS2812 status LEDs, Wi-Fi provisioning (Espressif protocomm), MQTT, and BLE HID (0/1 to a host). Wi-Fi and Bluetooth can run together in normal operation.
 
+**Stack (Rust):** `no_std` Rust with **esp-hal**, **esp-radio** (Wi-Fi + BLE), Embassy, and MQTT over Wi-Fi STA.
+
 **License:** Apache-2.0 — see [LICENSE](LICENSE).
 
 ---
@@ -27,16 +29,16 @@ Full behavior, MQTT topics, and LED mapping: [docs/spec/product_spec.md](docs/sp
 
 | Stack | Path | Build |
 |-------|------|--------|
-| **Rust** (no_std) | [`rust/app/`](rust/app) | [rust/README.md](rust/README.md) |
+| **Rust** (no_std) | [`rust/`](rust/) | [rust/README.md](rust/README.md) |
 | **Zephyr RTOS** | *integration pending* | Local `zephyr/` tree; not yet committed to this repo (round B) |
 
 ---
 
 ## Documentation
 
+- Open [`dualkey-provisioning.code-workspace`](dualkey-provisioning.code-workspace) in Cursor/VS Code (rust-analyzer + build tasks)
 - [docs/README.md](docs/README.md) — index
 - [docs/spec/product_spec.md](docs/spec/product_spec.md) — product behavior
-- [docs/rust/env_setup.md](docs/rust/env_setup.md) — Rust toolchain, build, flash
 
 ---
 
@@ -45,9 +47,3 @@ Full behavior, MQTT topics, and LED mapping: [docs/spec/product_spec.md](docs/sp
 - **Hardware (C demo):** [M5DualKey-UserDemo](https://github.com/m5stack/M5DualKey-UserDemo)
 - **Rust on ESP:** [The Rust on ESP Book](https://docs.espressif.com/projects/rust/book/)
 - **ESP BLE Provisioning app:** [Android](https://play.google.com/store/apps/details?id=com.espressif.provble) · [iOS](https://apps.apple.com/us/app/esp-ble-provisioning/id1473590141)
-
----
-
-## CI
-
-On push/PR to `main` / `master`, GitHub Actions builds `rust/app` (release + dev) and runs `cargo fmt --check`. See [.github/workflows/ci.yml](.github/workflows/ci.yml).

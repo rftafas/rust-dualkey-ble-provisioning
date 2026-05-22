@@ -1,6 +1,6 @@
 ---
 description: M5 Dual Key hardware and MQTT behavior
-globs: rust/app/**/*
+globs: rust/**/*
 ---
 
 # M5 Dual Key hardware
