@@ -51,9 +51,9 @@
             {
                 "label": "zephyr: build",
                 "type": "shell",
-                "command": "west build -b esp32s3_devkitc/esp32s3/procpu -p always .",
+                "command": "west build -b esp32s3_devkitc/esp32s3/procpu -p always ${workspaceFolder:DualKey}/zephyr",
                 "options": {
-                    "cwd": "${env:ZEPHYRPROJECTS}/dualkey-provisioning/zephyr"
+                    "cwd": "${env:ZEPHYRPROJECTS}"
                 },
                 "group": "build"
             }

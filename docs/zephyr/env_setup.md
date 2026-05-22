@@ -127,16 +127,26 @@ Expect `west topdir` → `C:/Projetos/zephyrprojects` and `west list` driven by 
 
 ## 7. Build and flash
 
-From the app directory inside the junction:
+From the West topdir, pass the monorepo app path (no junction required):
 
 ```powershell
-Set-Location $env:ZEPHYRPROJECTS\dualkey-provisioning\zephyr
+Set-Location $env:ZEPHYRPROJECTS
 west zephyr-export
-west build -b esp32s3_devkitc/esp32s3/procpu -p always .
-west flash
+west build -b esp32s3_devkitc/esp32s3/procpu -p always C:\Projetos\dualkey-provisioning\zephyr
+west flash -d C:\Projetos\zephyrprojects\build
 ```
 
-Or use IDE tasks **zephyr: west update** / **zephyr: build** in the workspace file.
+Build output lands under **`C:\Projetos\zephyrprojects\build`** (West topdir), not inside the monorepo app tree, when you invoke `west build` from `ZEPHYRPROJECTS` with an absolute app path.
+
+Or use IDE task **zephyr: build** in [`dualkey-provisioning.code-workspace`](../../dualkey-provisioning.code-workspace) (runs from `ZEPHYRPROJECTS` with `${workspaceFolder:DualKey}/zephyr`).
+
+**Optional junction** — if you prefer `west build .` from inside the West tree:
+
+```powershell
+cmd /c mklink /J C:\Projetos\zephyrprojects\dualkey-provisioning C:\Projetos\dualkey-provisioning
+Set-Location $env:ZEPHYRPROJECTS\dualkey-provisioning\zephyr
+west build -b esp32s3_devkitc/esp32s3/procpu -p always .
+```
 
 Implementation journal: [journal.md](journal.md).
 
