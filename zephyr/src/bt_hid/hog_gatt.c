@@ -8,6 +8,7 @@
 
 #include <string.h>
 
+#include <zephyr/autoconf.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/gatt.h>
 #include <zephyr/bluetooth/uuid.h>
@@ -15,7 +16,7 @@
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/util.h>
 
-LOG_MODULE_REGISTER(hog_gatt, CONFIG_LOG_DEFAULT_LEVEL);
+LOG_MODULE_REGISTER(hog_gatt);
 
 enum {
 	HIDS_NORMALLY_CONNECTABLE = BIT(1),

@@ -33,4 +33,15 @@ bool hog_adv_is_on(void);
 
 void hog_set_adv_on(bool on);
 
+/**
+ * Atomically clear pairing_mode and, if this call is the one that actually
+ * flipped the flag (atomic_set returns previous value != 0), turn off the
+ * BT-pairing LED and emit one "BT pairing mode: ended (<cause>)" LOG_INF.
+ * Race-safe: concurrent timeout / cancel / SMP-success callers all call here;
+ * only the first transition logs. cause string examples:
+ *   "success -- peer bonded", "timeout", "cancelled by user",
+ *   "provisioning started -- BT yields".
+ */
+void hog_pairing_finalize(const char *cause);
+
 #endif /* HOG_CONN_H */

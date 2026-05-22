@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Minimal proto3 wire helpers for Espressif WiFi provisioning (session.proto,
- * sec1.proto, wifi_config.proto, wifi_scan.proto) — no protoc dependency.
+ * sec1.proto, wifi_config.proto, wifi_scan.proto) -- no protoc dependency.
  */
 
 #ifndef ESP_PROV_PB_H
@@ -57,7 +57,7 @@ int esp_prov_pb_build_wifi_resp_get_status_connected(uint8_t *buf, size_t cap, s
 /* wifi_scan.proto */
 int esp_prov_pb_parse_scan_msg_type(const uint8_t *plain, size_t len, uint32_t *msg_type);
 
-/** Parse CmdScanResult embedded in WiFiScanPayload → start_index, count. */
+/** Parse CmdScanResult embedded in WiFiScanPayload -> start_index, count. */
 int esp_prov_pb_parse_cmd_scan_result(const uint8_t *plain, size_t len,
 				      uint32_t *start_index, uint32_t *req_count);
 

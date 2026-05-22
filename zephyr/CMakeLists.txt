@@ -51,5 +51,6 @@ target_sources(app PRIVATE
 	src/esp_prov/esp_prov_pb.c
 	src/esp_prov/esp_prov_sec1.c
 	src/esp_prov/esp_prov_shared.c
+	src/esp_prov/esp_prov_trace.c
 	src/esp_prov/esp_prov_ble.c
 )

@@ -22,7 +22,7 @@ void dualkey_hid_suspend_for_provisioning(void);
 /** Restore HID connectable adv after provisioning if bonded or in re-pair mode. */
 void dualkey_hid_resume_after_provisioning(void);
 
-/** Button 1 → digit 0; button 2 → digit 1 (when connected + encrypted). */
+/** Button 1 -> digit 0; button 2 -> digit 1 (when connected + encrypted). */
 void dualkey_hid_send_digit(bool digit_zero_for_button1);
 
 bool dualkey_hid_is_connected(void);
@@ -37,5 +37,16 @@ void dualkey_bt_repair_start(void);
 void dualkey_bt_repair_cancel(void);
 
 bool dualkey_hid_pairing_mode_active(void);
+
+/**
+ * Periodic poll: while bonded, not connected, not in pairing mode, not suspended,
+ * and connectable advertising is off, restart HID advertising. Call from the app
+ * coordinator at CONFIG_DUALKEY_CONNECTIVITY_RETRY_INTERVAL_MS cadence.
+ *
+ * Independent of Wi-Fi state — does not read STA / IPv4 / association status.
+ * Internally throttled by an absolute next-attempt deadline so frequent calls are
+ * cheap; only one bt_le_adv_start() per interval at most.
+ */
+void dualkey_hid_periodic_ensure_adv(void);
 
 #endif /* DUALKEY_HID_H */

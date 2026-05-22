@@ -1,24 +1,24 @@
 /*
  * SPDX-License-Identifier: Apache-2.0
  *
- * Application entry: bring-up subsystems, then delegate the main loop to the coordinator.
+ * Application entry: bring-up subsystems; coordinator runs as its own thread.
  */
 
+#include <zephyr/autoconf.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/kernel.h>
+#define LOG_LEVEL CONFIG_DUALKEY_LOG_LEVEL_APP_CONTROLLER
 #include <zephyr/logging/log.h>
 
 #include "app_coordinator.h"
 #include "app_wdt.h"
 #include "buttons.h"
 #include "bt_hid/dualkey_hid.h"
-#include "dualkey_mqtt.h"
 #include "esp_prov/esp_prov.h"
 #include "led_app.h"
-#include "mqtt_http.h"
 #include "mqtt_settings.h"
 
-LOG_MODULE_REGISTER(app, CONFIG_LOG_DEFAULT_LEVEL);
+LOG_MODULE_REGISTER(app);
 
 int main(void)
 {
@@ -32,6 +32,11 @@ int main(void)
 
 	dualkey_led_init();
 
+	/*
+	 * MQTT broker/user/pass from Zephyr settings (flash). Subsystem lifecycle
+	 * (dualkey_mqtt / mqtt_http worker threads) is owned by app_coordinator --
+	 * they belong to operation mode and are stopped during provisioning / BT re-pair.
+	 */
 	if (dualkey_mqtt_settings_init() != 0) {
 		LOG_WRN("MQTT settings init failed");
 	}
@@ -42,22 +47,18 @@ int main(void)
 		dualkey_hid_init();
 	}
 
-	dualkey_mqtt_init();
-	mqtt_http_init();
-
 	buttons_resync();
 
+#if IS_ENABLED(CONFIG_DUALKEY_APP_LOG_DEBUG)
 	LOG_INF("main: init done (console alive)");
-
-	app_coordinator_init();
-
-#if defined(DUALKEY_APP_LIFECYCLE_LOG)
-	LOG_INF("app: main loop running");
 #endif
 
-	while (true) {
-		app_coordinator_run_step();
-	}
+	/*
+	 * Policy thread: boot STA join from wifi_credentials, buttons, provisioning, LED.
+	 * Coordinator also starts operation-mode services (MQTT + mqtt_http) and tears them
+	 * down across provisioning / BT re-pair so those modes get a clean radio.
+	 */
+	app_coordinator_init();
 
 	return 0;
 }

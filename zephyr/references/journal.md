@@ -2,6 +2,98 @@
 
 Lab notebook for this Zephyr bring-up: problems we hit, what caused them, and how we fixed them. Think of it as a **journal of the quest**—append as you go.
 
+### Provisioning payload hex must require both DBG and "Packet sniffing" Kconfig (2026-04-30)
+
+**Symptom:** With `CONFIG_ESP_PROV_DIAG_EXTENDED=y` (Extended debug — *PDU summaries*, no payload), HTTP body hex was still leaking on every transfer:
+```
+<dbg> prov_softap: http_log_hex: HTTP TX body preview len=63 hex 10 01 5a 3b 08 01 aa 01 ...
+```
+The Kconfig contract is the opposite — payload hex belongs to `ESP_PROV_DIAG_PACKETS` only ("Packet sniffing — payload hex … noisy; may expose credentials"), and Extended is meant to be summary-only (`prov pkt #N where dir len=...`, one INF/DBG line per logical PDU).
+
+**Root cause:** `http_log_hex()` in `esp_prov_run.c` and both call sites (HTTP TX 200 body, HTTP RX POST body) were gated on `CONFIG_ESP_PROV_APP_TRACE || CONFIG_ESP_PROV_PKT_LOG || CONFIG_ESP_PROV_CONSOLE_PROBE` — too broad. `ESP_PROV_DIAG_EXTENDED` enables `ESP_PROV_PKT_LOG` (correctly, for summaries), and that pulled raw HTTP body hex along with it. The BLE counterpart inside `esp_prov_trace_app()` was already correct: PDU summary line under `PKT_LOG`, payload hex inner block under `APP_TRACE` only.
+
+**Fix:** Tighten the HTTP payload-hex gate to **only** `CONFIG_ESP_PROV_APP_TRACE` (set exclusively by `ESP_PROV_DIAG_PACKETS`). DNS/TCP `prov_net_hexdump()` is already gated on `ESP_PROV_SOFTAP_NET_HEX` (also `DIAG_PACKETS`-only). Net result: at Extended you get `prov pkt #N …` summaries (BLE + HTTP) and nothing else; switching to "Packet sniffing" adds the payload bytes on both transports symmetrically.
+
+**Rule:** Payload bytes (hex, hexdump, raw protobuf, anything that can carry PoP / SSID / PSK) require **both** the matching log level **and** an explicit "Packet sniffing" Kconfig. PDU summaries (length, direction, monotonic id) may live at the lighter "Extended" tier. Anyone adding a new payload-hex helper must follow `http_log_hex()` / `esp_prov_trace_app()` payload block: a single `#if IS_ENABLED(CONFIG_ESP_PROV_APP_TRACE)` (or, for SoftAP wire taps, `CONFIG_ESP_PROV_SOFTAP_NET_HEX`) — never an OR with `PKT_LOG` / `CONSOLE_PROBE`.
+
+### BT host log flood during provisioning + post-prov pairing — drop `BT_CONN/GATT/ATT` to WRN by default (2026-04-30)
+
+**Symptom A (flood):** A single BLE provisioning session printed thousands of `<dbg> bt_conn: …` / `<dbg> bt_att: …` / `<dbg> bt_gatt: …` lines (per-fragment `tx_alloc`/`tx_free`/`conn_ref`/`send_buf`/`bt_conn_tx_processor` plumbing). Useful protocomm progress (`<dbg> prov_pkt: prov pkt #N …`) was buried 30:1 in BLE host mechanics and the USB-Serial/JTAG buffer fell behind on flush.
+
+**Symptom B (crash on post-provisioning HID pair):** Right after the post-provisioning peer reconnects for HID/SMP, GATT Service Changed bookkeeping runs (`sc_indicate` → `sc_process` → `sc_save` → `find_sc_cfg` → `bt_gatt_attr_write_ccc`) on the **`BT LW WQ`** thread (Bluetooth long workqueue, `CONFIG_BT_LONG_WQ_STACK_SIZE`). With `BT_GATT` at DBG, `LOG_MODE_IMMEDIATE` vfprintf frames on top of the GATT bookkeeping frames overflow that 1024 / 1200-byte stack:
+```
+<err> os: >>> ZEPHYR FATAL ERROR 2: Stack overflow on CPU 0
+<err> os: Current thread: 0x... (BT LW WQ)
+```
+Same class of failure as the earlier `bt_tx_processor` overflow journal entry, just on a **different** BT host thread.
+
+**Context:** `CONFIG_BT_CONN_LOG_LEVEL_DBG=y` + `CONFIG_BT_GATT_LOG_LEVEL_DBG=y` + `CONFIG_BT_ATT_LOG_LEVEL_DBG=y` were left on after the **`bt_tx_processor` stack overflow with `BT_CONN/GATT/ATT` at DBG — wrong Kconfig knob (2026-04-30)** investigation, kept on “for the targeted advertising debug session.” Once the BLE host wire-level path is stable they only add noise; per-PDU progress is already captured by `prov_pkt` (one INF line per logical PDU, behind `CONFIG_ESP_PROV_DIAG_EXTENDED=y` → `CONFIG_ESP_PROV_PKT_LOG=y`).
+
+**Fix:** Switch the three host modules to **WRN** in `prj.conf` (errors and warnings still appear); drop the matching `CONFIG_BT_TX_PROCESSOR_STACK_SIZE=4096` override (default 1024 is enough at WRN — the 4096 was specifically to absorb `LOG_MODE_IMMEDIATE` vfprintf frames at DBG). The same change removes the **`BT LW WQ`** overflow on post-provisioning HID pairing (Symptom B): no DBG vfprintf frames means the GATT Service Changed bookkeeping fits in the default Long-WQ stack. DRAM use fell from **99.94 % → 97.36 %** of `dram0_0_seg`. Comment in `prj.conf` explains how to re-enable any of them at DBG **and** restore the 4096 stack when actually debugging the BLE host (and warns that re-enabling **`BT_GATT`** at DBG also needs **`CONFIG_BT_LONG_WQ_STACK_SIZE`** raised, not just `BT_TX_PROCESSOR_STACK_SIZE`).
+
+**Lesson:** Treat per-fragment BLE host DBG as a **debug-session knob**, not a default. The same DBG level affects multiple BT host threads (`bt_tx_processor`, `BT LW WQ`, BT RX WQ); each has its own stack Kconfig and any of them can crash when DBG vfprintf frames stack up. Application-layer progress belongs on `prov_pkt` (and the per-subsystem product loggers under `CONFIG_DUALKEY_LOG_LEVEL_*`), so reducing host-stack chatter does not hide provisioning state.
+
+### Boot/provisioning log noise — what each error actually means (2026-04-30)
+
+**Context / Direction:** Several scary-looking error lines fire on every boot+provisioning run. None of them indicate the BLE-discovery regression we are debugging; they are pre-existing transient or semantic-misuse cases. Document them so the next reader does not chase the wrong thread.
+
+- `SHA-256 comparison failed ... Attempting to boot anyway` — Espressif simple-boot image-metadata check; harmless when we are not using MCUboot/secure boot. App boots normally afterwards.
+- `<err> net_wifi_mgmt: Connection request failed (-120)` — Zephyr minimal libc maps **`-120 = EALREADY`**. This means a Wi-Fi connect was already in flight; the retry loop simply asked again. Logged as `<err>` by the Zephyr Wi-Fi mgmt layer itself (not us). Already mitigated in `wifi_sta_offline_poll()` by skipping `connect_saved()` while `dualkey_wifi_sta_associated()` is true.
+- `<err> net_tcp: net_context_get(): -2` / `Cannot allocate a new TCP connection` — `-2 = ENOENT` from `net_context_get()` when the `CONFIG_NET_MAX_CONTEXTS` pool is empty. Triggered by phone captive-portal/HTTPS bursts on top of DHCP/DNS/HTTP/protocomm during SoftAP. Non-fatal in this run; if it becomes routine, raise `CONFIG_NET_MAX_CONTEXTS` further or close TLS-probe sockets faster in `esp_prov_run.c`.
+- `<wrn> net_if: iface 2 pkt ... send failure status -5` — `-5 = EIO` transient packet send during SoftAP/APSTA bring-up. Non-fatal because subsequent stages (DHCP server, HTTP listen, BLE adv) succeed.
+
+**Lesson:** Treat any new run of these as "background noise" unless the count or timing changes. The regression we actually need DBG output to diagnose is "phone scanner does not list `PROV_DualKey`", not these lines.
+
+### `bt_tx_processor` stack overflow with `BT_CONN/GATT/ATT` at DBG — wrong Kconfig knob (2026-04-30)
+
+**Symptom:** A few hundred ms after the first ACL is up, `ZEPHYR FATAL ERROR 2: Stack overflow on CPU 0` on thread `bt_tx_processor`. Last log line is truncated mid-`<dbg> bt_conn:` print; the previous lines are `bt_conn_tx_processor: TX process` → `send_buf` → `conn_tx_alloc`. EXCCAUSE 63, faulting PC inside the vendor controller TX path called from vfprintf.
+
+**Trap (assumed wrong knob):** First fix attempt set `CONFIG_BT_HCI_TX_STACK_SIZE_WITH_PROMPT=y` + `CONFIG_BT_HCI_TX_STACK_SIZE=8192`. The crash reproduced with **identical SP** — proof the bumped stack was not the one that overflowed. `CONFIG_BT_HCI_TX_STACK_SIZE` sizes the **HCI command sender thread** named `BT TX`, not the workqueue named `bt_tx_processor`.
+
+**Root cause:** In Zephyr `subsys/bluetooth/host/hci_core.c`, when `CONFIG_BT_TX_PROCESSOR_THREAD=y` (default) the work queue that runs `bt_conn_tx_processor()` / `send_buf()` / `conn_tx_alloc()` is created from `K_THREAD_STACK_DEFINE(bt_tx_processor_stack, CONFIG_BT_TX_PROCESSOR_STACK_SIZE)` and named `bt_tx_processor`. Default is **1024**. Under `CONFIG_LOG_MODE_IMMEDIATE`, every `LOG_DBG` formats via vfprintf **on the caller stack**; with `BT_CONN_LOG_LEVEL_DBG=y` (+ `BT_GATT/BT_ATT`) the per-buf TX path emits three back-to-back DBG lines, and 1024 cannot hold even one vfprintf frame plus the host TX frames.
+
+**Fix:** Set `CONFIG_BT_TX_PROCESSOR_STACK_SIZE=4096` in `prj.conf` (was relying on the 1024 default). Removed the misdirected `BT_HCI_TX_STACK_SIZE` overrides. Comment in `prj.conf` calls out the easy-to-confuse pair (`BT TX` vs `bt_tx_processor` threads) so this trap doesn't reappear. No change to log levels — the `bt_conn/bt_gatt/bt_att` DBG traces stay on for the targeted advertising debug session.
+
+**Lesson:** Always confirm a stack-overflow fix by re-checking SP after rebuild — identical SP on a second crash is the smoking gun for "wrong stack bumped".
+
+### BLE provisioning scan regression — targeted advertising debug (2026-04-30)
+
+**Symptom:** Provisioning logs report `BLE provisioning advertising as "PROV_DualKey"`, but the phone/generic scanner still does not list the provisioning peripheral. The advertisement payload/name is intentionally kept in the last known-good shape: flags + provisioning UUID in primary AD, full `PROV_DualKey` in scan response.
+
+**Direction:** Enable focused debug for the provisioning BLE path instead of changing the payload. `ESP_PROV_DIAG_EXTENDED` is enabled for provisioning PDU summaries, `prov_ble` logs the `bt_set_name() -> GATT register -> bt_le_adv_start()` sequence with AD/SD item counts and payload lengths, and Bluetooth host modules relevant to GATT (`BT_CONN`, `BT_GATT`, `BT_ATT`) are compiled at DBG.
+
+**Trap:** First debug build also raised `BT_HCI_CORE_LOG_LEVEL_DBG`, which under `LOG_MODE_IMMEDIATE` formats every HCI cmd via vfprintf on the `bt_tx_processor` stack and overflows it during init (`ZEPHYR FATAL ERROR 2: Stack overflow ... bt_tx_processor`). HCI core is kept at WRN; the right knob to raise here is `CONFIG_BT_TX_PROCESSOR_STACK_SIZE` (we now pin it at 4096 to also cover `BT_CONN/BT_GATT/BT_ATT` at DBG — see entry above). NB: `CONFIG_BT_HCI_TX_STACK_SIZE` sizes a *different* thread (`BT TX`, the HCI command sender) and does not help with this overflow.
+
+**Trap:** A previous run had used `west build -- -DEXTRA_CONF_FILE=production.conf`, which forces `CONFIG_LOG_MAX_LEVEL=3`. Because CMake caches `EXTRA_CONF_FILE`, every subsequent non-pristine build kept the production overlay applied, silently compiling out every `LOG_DBG`. Recovery: pristine rebuild with `-UEXTRA_CONF_FILE` (or `west build -p`).
+
+### Radio quiesce invariant — coordinator owns pre-provisioning teardown (2026-04-30)
+
+**Context / Direction:** Provisioning expects to own the BLE and Wi-Fi radios exclusively. Before this refactor, the teardown was split: `app_coordinator_on_provisioning_started()` stopped MQTT/HTTP and suspended HID, but `esp_prov_run_logged()` still called `dualkey_wifi_sta_prepare_for_provisioning()` from inside the provisioning work item. This violated the invariant because the work item runs on a separate queue and could race boot-time Wi-Fi retries or periodic HID adv-ensure loops that were not yet gated.
+
+**Fix:** Moved `dualkey_wifi_sta_prepare_for_provisioning()` into `app_coordinator_on_provisioning_started()`, after HID ACL drain. The full quiesce sequence is now:
+
+1. `atomic_set(&s_prov_session_active, 1)` — gates all retry/ensure loops immediately.
+2. `operation_services_stop()` — no open MQTT/HTTP sockets.
+3. `dualkey_hid_suspend_for_provisioning()` + `hog_wait_hid_acl_cleared()` — no HID adv or ACL.
+4. `dualkey_wifi_sta_prepare_for_provisioning()` — STA disconnected and quiesced.
+5. Submit `prov_work`.
+
+Provisioning internals (`esp_prov_run_logged()`) no longer call any radio-ownership function. On finish, HID and services are resumed **before** `s_prov_session_active` is cleared, so the retry loops cannot fire during the handoff gap.
+
+**Rule going forward:** Any new code that starts a radio-using activity must gate on `app_provisioning_is_busy()` or observe `s_prov_session_active` via the existing polling paths. Do not call radio teardown from inside provisioning transport code.
+
+### Periodic STA + BLE adv retries — independent, 3 s default (2026-04-29)
+
+**Symptom:** After **`NET_REQUEST_WIFI_CONNECT_STORED`** at boot returned **0** (`Connection requested`), the device stayed offline (Wi‑Fi pixel **yellow**) and the only log every minute was **`Wi-Fi: saved credentials but not connected to AP`**. Looked like the firmware was retrying — it wasn't.
+
+**Root cause:** **`wifi_boot_poll()`** in **`src/app_coordinator.c`** ran a one-shot state machine: **`WB_WAIT_DELAY` → single `connect_saved()` → `WB_WAIT_IPV4` (passive wait) → `WB_DONE`**. Once **`WB_DONE`**, no further STA joins were issued — the minute-cadence line was just **`connectivity_saved_not_online_warn`** repeating because the offline condition was still true. BLE HID had a similar gap: **`adv_restart_work_fn`** has bounded retries on **`-ENOMEM` / `-EAGAIN`** and after that connectable advertising stayed off until the next disconnect event.
+
+**Fix:** Replace the one-shot Wi‑Fi state machine with **`wifi_sta_offline_poll()`** that re-issues **`dualkey_wifi_sta_connect_saved()`** at **`CONFIG_DUALKEY_CONNECTIVITY_RETRY_INTERVAL_MS`** (default **3000**) while **credentials present + !IPv4**. Yellow latch semantics preserved: immediate on **`rc != 0`**; delayed via an IPv4 watch armed on the first **`rc == 0`** with **`CONFIG_DUALKEY_WIFI_BOOT_IPV4_TIMEOUT_MS`**. New **`dualkey_hid_periodic_ensure_adv()`** (in **`src/bt_hid/dualkey_hid.[ch]`**) restarts HID advertising at the same cadence when **bonded, !connected, !suspended, !pairing, `!hog_adv_is_on()`**. **Independence:** each subsystem owns its own next-attempt deadline (**`s_wifi_next_attempt_ms`** / **`s_ble_next_attempt_ms`**); Wi‑Fi retries do not branch on BLE state and BLE recovery does not read STA / IPv4. Coordinator calls both inside the existing **`!provisioning && !pairing`** block in **`app_coordinator_iteration()`**. **`wifi_boot_cancel()`** now defers the next STA attempt by **`CONFIG_DUALKEY_WIFI_BOOT_DELAY_MS`** so the radio settles after provisioning exits before retries resume.
+
+### README — local Kconfig, operation, hardware, links (2026-04-29)
+
+**Context / Direction:** Expanded root **`README.md`** with sections for **local `Kconfig` menu map**, **operation modes table**, **hardware (DualKey + devkit overlay)**, and **curated links** (Zephyr, Espressif app/protocol, M5, Home Assistant). Build/West/ZEPHYR_BASE content preserved; duplicate intro bullets consolidated into those sections.
+
 **Reading order:** (1) **Zephyr workflow** — tutorial first, then pin **`zephyr/`** when switching versions. (2) **Findings digest** — table of current app fixes. (3) Dated sections below (West manifest notes, toolchain, then long-tail **EXCCAUSE** / BLE / SoftAP archaeology).
 
 For step-by-step setup, see [env_setup.md](env_setup.md). For product and provisioning design, see [product_spec.md](product_spec.md) and [provisioning.md](provisioning.md).
@@ -28,6 +120,14 @@ Cross-reference for the main fixes we validated in **`esp-ble-provisioning`** (d
 
 | Area | Finding | Mitigation in tree |
 |------|---------|-------------------|
+| **Provisioning LED vs API contract** | Product rule: UI “start provision” → **blue blink** → **`esp_prov_run_logged()`** only → stop blink when the API returns (any outcome). **`prov_work_handler`** used to call **`on_provisioning_started()`** after queueing, so LED lagged submit; **`app_provisioning_is_busy()`** used **`k_work_busy_get`** and was false until the work ran. | **`app_coordinator_on_provisioning_started()`** runs **before** **`k_work_submit_to_queue`** (long-hold key 0). **`s_prov_session_active`** atomic: **`app_provisioning_is_busy()`** true for the whole session. Handler only runs **`esp_prov_run_logged()`** then **`on_provisioning_finished()`**. Submit failure (**`k_work_submit_to_queue` < 0** only) → **`on_provisioning_finished(ESP_PROV_ERR_INTERNAL)`** — **not** **`!= 0`**: Zephyr returns **1** when newly queued. |
+| **BT re-pair blue “barely blinks”** | **`hid_security_changed`** cleared pairing mode + LED as soon as **L2** completed; SMP can finish in **&lt; 250 ms**, before a full blink half-period, and **`blink_fn`** did not call **`render()`** so updates waited on **`dualkey_led_poll()`**. | **`CONFIG_DUALKEY_BT_PAIR_LED_MIN_MS`** (default **2000**): defer **`pairing_mode` + LED off** until at least that long after **`hog_arm_pairing_session()`** if L2 succeeds sooner. **`0`** disables the minimum (immediate hide at L2). |
+| **BLE prov connect / 0x13 churn + “worse”** | Logs showed **connect → ~0.5 s → disconnect reason 0x13 → adv restart** in a loop while GATT stayed registered (not full **`esp_prov_ble_stop`**). **`render()` inside `blink_fn`** ran on **sys workqueue** with **irq_lock** + SPI — contends with BLE host work on the same queue. Optional **`ESP_PROV_BLE_IDLE_AFTER_DISCONNECT_SEC`** adds more syswq work. | **`blink_fn`** no longer calls **`render()`** (poll-only refresh). **`ESP_PROV_BLE_IDLE_AFTER_DISCONNECT_SEC`** default **0** (opt-in in **`prj.conf`**). **`BLE_ADV_RESTART_DELAY_MS`** **150** (was **80**) before **`bt_le_adv_start`** after disconnect. |
+| **“No Wi‑Fi connecting message” at boot** | **`wifi_boot_poll()`** only logged **`LOG_INF`** when it actually called **`dualkey_wifi_sta_connect_saved()`**. If there were **no saved credentials** (fresh device or never provisioned), it exited **`WB_DONE` with no line** — looked like “not implemented.” | **`LOG_INF`** when skipping: **no credentials in Zephyr `wifi_credentials`**, or **STA already has IPv4** before join. |
+| **main.c init clarity** | **`LOG_INF("main: init done")`** was always on; MQTT settings vs MQTT/HTTP threads was unclear; **`app_coordinator.c`** used **`DUALKEY_APP_LIFECYCLE_LOG`** without **`app_diag.h`**. | Gate **`main: init done`** with **`CONFIG_DUALKEY_APP_LOG_DEBUG`**. Comments: settings load vs workers vs coordinator Wi‑Fi boot; **`app_coordinator_init()`** before **`dualkey_mqtt_init`/`mqtt_http_init`**. **`#include "app_diag.h"`** in **`app_coordinator.c`**. |
+| **Main thread empty loop** | **`main()`** spun forever calling **`app_coordinator_run_step()`** after init — extra indirection; policy loop belongs with the coordinator. | **`app_coordinator_init()`** starts thread **`app-coordinator`** (**`CONFIG_DUALKEY_APP_THREAD_STACK_SIZE`**, prio **PREEMPT 9**) running **`app_coordinator_task` → `app_coordinator_iteration()`**. Lifecycle log **`app: coordinator task running`** when **`DUALKEY_APP_LIFECYCLE_LOG`**. **`main()`** returns after init. |
+| **STA credentials: use net stack, not ad‑hoc settings** | Persisting SSID/PSK only via **`esp_wifi_set_config`** was unreliable across reboot; a custom **`dualkey/wifi`** settings subtree duplicated Zephyr’s **`wifi_credentials`** API + storage layout. | **`CONFIG_WIFI_CREDENTIALS`**, **`CONFIG_WIFI_CREDENTIALS_BACKEND_SETTINGS`**, **`CONFIG_WIFI_CREDENTIALS_CONNECT_STORED`**. Save with **`wifi_credentials_set_personal_struct()`** after driver persist; boot uses **`NET_REQUEST_WIFI_CONNECT_STORED`**. Optional one-time migration from **`esp_wifi_get_config(STA)`** when **`wifi_credentials`** is empty. Factory reset: **`wifi_credentials_delete_all()`**. |
+| **MQTT / HTTP “no IPv4” vs DHCP tentative** | **`dualkey_mqtt.c`** / **`mqtt_http.c`** used **`NET_ADDR_PREFERRED`** for STA; **`dualkey_wifi_sta`** uses **`NET_ADDR_ANY_STATE`** because DHCP can sit in **TENTATIVE** during DAD — MQTT could wait extra seconds for no reason. | Use **`NET_ADDR_ANY_STATE`** for STA readiness in MQTT paths; align wording (**settings** not “NVS”). Prefer **`zsock_poll`** over POSIX **`poll()`** next to **`mqtt_http`**’s native sockets. Broker host: prefer Zephyr **`dns_get_addr_info()`** + **`net_addr_pton()`** for literals over POSIX **`getaddrinfo()`**. |
 | **Wall-clock timeout** | Millisecond Kconfig was easy to mis-set; product wanted **seconds** as an int (**0–32767**). | **`CONFIG_ESP_PROV_SESSION_TIMEOUT_SEC`** (product **300** s = 5 min); **`prov_controller`** uses **`k_uptime_get() + sec * 1000`**. **`0`** → zero added ms (first poll cancels). |
 | **Kernel heap CMake warning** | **`CONFIG_HEAP_MEM_POOL_SIZE=20480`** was **below** the Kconfig sum of **`HEAP_MEM_POOL_ADD_SIZE_*`** (e.g. **51200 + 25600 + 4096 = 80896** on esp32s3_devkitc + Wi‑Fi + BT + board). Build **forced** the higher value anyway. | Set **`CONFIG_HEAP_MEM_POOL_SIZE=80896`** in **`prj.conf`** to match the sum and silence the warning (same runtime RAM as before). |
 | **mbedTLS CMake WARNING** | **`CONFIG_MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS=y`** triggers **`legacy_support.cmake`** **`message(WARNING …)`** — intentional upstream noise until PSA-only consumers. | Keep for **hostap** + **sec1** legacy includes; comment in **`prj.conf`**. Removing it needs a larger refactor, not a one-line toggle. |
@@ -65,6 +165,8 @@ Cross-reference for the main fixes we validated in **`esp-ble-provisioning`** (d
 | **GPIO IRQ printk flood + bounce → duplicate press edges** | **`prov_irq_log_work_fn`** ran every edge; **`fsm_poll`** emitted a **`PRESS_EDGE`** on every 0→1 without a quiet window. | **`CONFIG_BUTTONS_DEBUG_GPIO_IRQ`** (default off): no IRQ log spam; when on, **sw0/sw1** label + **200 ms** rate limit. **`CONFIG_BUTTONS_DEBOUNCE_MS`** (default **60**): min interval between accepted press edges per key. |
 | **BLE prov adv `bt_le_adv_start -12` after HID** | HID **`bt_conn_disconnect`** + prov **`bt_le_adv_start`** back-to-back; controller/host not ready (**`-ENOMEM`**). | **`hog_wait_hid_acl_cleared(1500)`** after **`dualkey_hid_suspend_for_provisioning()`** in **`esp_prov_ble_start()`**. **`hid_connected`**: still **no disconnect** when suspended (provisioning phone uses same ACL rule as journal). |
 | **“Nothing on console” vs hang** | No lines: wrong COM / not the USB‑JTAG CDC port; or boot never reached app. “Hang”: long **silent** stretches are often **normal** — prov routine **2 s** RF delay, **~1.5 s** HID ACL drain, then SoftAP/HTTP bring-up. **`LOG_MODE_IMMEDIATE`** + full USB TX can still **block** the caller if the host does not read. | **`CONFIG_BOOT_BANNER=y`** (kernel line); **`printk("main: init done (console alive)")`** after init; **`LOG_INF`** before **`k_sleep(2 s)`** in prov routine and before/after HID ACL wait in **`esp_prov_ble_start()`**. Use **`west espressif monitor`** on the **USB** device from **`app.overlay`** (`zephyr,console = &usb_serial`). |
+| **BLE sec1: `ctr_drbg_seed -52` + `ecp_group_load -141`** | **-52** = **`mbedtls_entropy_func`** failing under TF‑PSA on ESP32 (SoftAP+BLE). **-141** on **`ecp_group_load`** when **`transport_open`** failed but BLE still accepted the central (bad DRBG state). | **`CONFIG_PSA_WANT_KEY_TYPE_ECC_PUBLIC_KEY=y`**. **`rng_ensure()`** uses **`mbedtls_entropy_*`** + retries for **-52**. **`ble_connected`**: disconnect if **`transport_open`** fails. |
+| **BLE sec1: `ecdh_gen_public -141` after CSRNG-only DRBG seed (2026-04-16)** | Seeding CTR‑DRBG **only** via **`sys_csrand_get()`** removed **`ctr_drbg_seed -52`** but **`mbedtls_ecdh_gen_public`** then returned **-141** (PSA/MPI / TF‑PSA path) — regression vs **`mbedtls_entropy_func` + `mbedtls_entropy_context`**. | **`rng_ensure()`** reverted to **`mbedtls_ctr_drbg_seed(..., mbedtls_entropy_func, &s_entropy, …)`** with **retry + free on failure** for transient **-52**; keep **`ble_connected`** guard if **`transport_open`** fails. |
 
 ### IDF monitor / USB console backlog (2026-04-10)
 
@@ -687,8 +789,8 @@ Confirmed by comparing with the Rust reference (`wifi_ap.rs`), which solves this
 **Enable / level:**
 
 - Baseline: [`prj.conf`](../prj.conf) already uses `CONFIG_LOG=y`, `CONFIG_LOG_MODE_IMMEDIATE=y`, and UART/USB console — good for ordered logs.
-- Our lease lines use **`LOG_INF`** under module `esp_prov_run` (`CONFIG_LOG_DEFAULT_LEVEL` must allow INFO, typically default 3).
-- Optional per-module: `CONFIG_LOG_MODULE_LEVEL` for `esp_prov_run` if you need DBG only there.
+- Our lease lines use **`LOG_DBG`** under module `prov_softap` (`CONFIG_DUALKEY_LOG_LEVEL_PROVISIONING` and `CONFIG_LOG_MAX_LEVEL` must allow DBG to see them).
+- Optional per-module: `CONFIG_LOG_MODULE_LEVEL` for `prov_softap` if you need DBG only there.
 - `CONFIG_ESP_PROV_APP_TRACE` does **not** control DHCP lease dumps; it only adds optional HTTP hex tracing.
 
 **What each message means:**
@@ -925,7 +1027,7 @@ The `apsta_mode` sample works because it **never calls `esp_wifi_start()` more t
 
 ### App coordinator + LED as slave (2026-04-15)
 
-**Direction:** **`buttons.c`** only reports **`button_event_t`**. **`app_coordinator.c`** is the policy hub: inputs (button events, **`k_uptime`** phases for boot Wi‑Fi, **`app_provisioning_is_busy()`**) are interpreted there; outputs are explicit commands (**`dualkey_led_*`**, **`dualkey_wifi_sta_*`**, **`k_work_submit`**, HID/MQTT). It decides provisioning start/cancel, BT re-pair start/cancel, factory reset, boot STA join from NVS, and normal short-press behavior (**`policy_key_short_press`** → **`dualkey_led_set_key_logical()`** + MQTT). Thin helpers (**`dualkey_wifi_sta.c`**) perform **`net_mgmt`** / **`esp_wifi_get_config`** only — no product rules. **`led_app`** exposes imperative **`dualkey_led_set_key_logical(key, on)`**; **`dualkey_led_toggle_key`** removed from the public API. **`app_provisioning_is_busy()`** and **`app_coordinator_init` / `app_coordinator_run_step`** live in the coordinator; **`app_hooks.h`** includes **`app_coordinator.h`**. **`main.c`** is bring-up + **`while (1) app_coordinator_run_step()`**.
+**Direction:** **`buttons.c`** only reports **`button_event_t`**. **`app_coordinator.c`** is the policy hub: inputs (button events, **`k_uptime`** phases for boot Wi‑Fi, **`app_provisioning_is_busy()`**) are interpreted there; outputs are explicit commands (**`dualkey_led_*`**, **`dualkey_wifi_sta_*`**, **`k_work_submit`**, HID/MQTT). It decides provisioning start/cancel, BT re-pair start/cancel, factory reset, boot STA join from NVS, and normal short-press behavior (**`policy_key_short_press`** → **`dualkey_led_set_key_logical()`** + MQTT). Thin helpers (**`dualkey_wifi_sta.c`**) perform **`net_mgmt`** / **`esp_wifi_get_config`** only — no product rules. **`led_app`** exposes imperative **`dualkey_led_set_key_logical(key, on)`**; **`dualkey_led_toggle_key`** removed from the public API. **`app_provisioning_is_busy()`** and **`app_coordinator_init`** (starts **`app-coordinator`** thread) live in the coordinator; **`app_hooks.h`** includes **`app_coordinator.h`**. **`main.c`** is bring-up + **`while (1) app_coordinator_run_step()`**.
 
 **Provisioning LED end:** **`esp_prov_run_logged()`** returns **`esp_prov_result`**; **`prov_work_handler`** calls **`app_coordinator_on_provisioning_finished(result)`** for every terminal return (**OK**, **timeout**, **cancel**, other errors). Product policy clears the provisioning modal LED in that hook (same path for success and timeout unless you branch on **`result`**).
 
@@ -1001,6 +1103,14 @@ The `apsta_mode` sample works because it **never calls `esp_wifi_start()` more t
 
 **Fix:** (1) Wrap **`http_log_hex`** in **`esp_prov_run.c`** with the same **`CONFIG_ESP_PROV_{PKT_LOG,CONSOLE_PROBE,APP_TRACE}`** guard as **`esp_prov_trace_app`**. (2) Add **`CONFIG_ESP_PROV_DEVELOPER_TRANSPORT`**; **`CONFIG_ESP_PROV_SOFTAP_NET_HEX`** **`depends on`** it; log in **`esp_prov_ble_start()`** that DNS/TCP MSG_PEEK is SoftAP-only. (3) **`dualkey_hid_suspend_for_provisioning()`** clears **`pairing_mode`**, cancels SMP timeout work, and turns off pairing LED modal so HID re-pair state does not overlap provisioning. (4) Default board fragment no longer sets **`CONFIG_BUTTONS_IGNORE_KEY2`** (both keys active on M5 without prj overrides).
 
+**Lessons (dual-transport / UX — design chat, not duplicate of bullets above):**
+
+- **First transport wins:** The **first** successful **BLE central** connection selects BLE and tears down **SoftAP HTTP/DNS** (AP may stay for scan). The **first** HTTP request matching **`http_req_is_provisioning()`** (e.g. **GET `/proto-ver`**) selects SoftAP and **`esp_prov_ble_stop()`** — later BLE connects can be **rejected**. If the phone **associates to `PROV_*` Wi‑Fi** and hits provisioning HTTP **before** finishing BLE-only flow, logs show **SoftAP** winning and **no** GATT **`prov pkt`** lines — that is **policy**, not a missing **`prj.conf`**. Grep **`Provisioning: BLE transport selected`** vs **`Provisioning: SoftAP transport selected`** and **`BLE: rejected — SoftAP provisioning already selected`**.
+- **Symmetric “packet” visibility:** Treat **PDU / user / developer** debug as **one decision per tier for both transports**. SoftAP-only extras (**`http_log_hex`**, **`MSG_PEEK`**) must not look “always on” when BLE is quiet under the same build flags — either gate them or parent them (**`DEVELOPER_TRANSPORT`**) and **log once on BLE** that there is no wire-level peer.
+- **DualKey vs PROV on the scanner:** User confusion is usually **BLE identity** (complete local name / bonded **DualKey** list / transport race), **not** the fact that **prov** and **re-pair** share the **same blue LED pattern** — product can keep **one** modal blink; fix identity with **state** (**clear re-pair** on prov entry), **ordering** (**`bt_set_name`** + prov adv), and understanding **first-transport** behavior.
+- **Second key “dead”:** **`CONFIG_BUTTONS_IGNORE_KEY2=y`** forces **`k2=false`** in **`read_keys()`** — avoid **`prj.conf` vs board `=n`/`=y` wars**; prefer **both keys on** for M5 or **DT-disable `sw1`** for bare DevKit with no GPIO17 key.
+- **“Wrong LED” during prov:** **`led_app`** modal uses **both** pixels identically for prov/pair; **per-key** dim/bright is **normal operation** only. If **short-press** seems to light the “other” LED, suspect **WS2812 chain order** (first pushed pixel vs PCB left/right), not provisioning mode logic.
+
 ---
 
 ### MQTT client + STA HTTP config page (2026-04-10)
@@ -1011,9 +1121,16 @@ The `apsta_mode` sample works because it **never calls `esp_wifi_start()` more t
 - **`dualkey/mqtt` settings tree** — `SETTINGS_STATIC_HANDLER_DEFINE` for host, port, user, pass, client, tls (`mqtt_settings.c`).
 - **`dualkey_mqtt` thread** — plain TCP MQTT 3.1.1, `getaddrinfo()` for broker host, `k_msgq` for publish requests (drops when offline/full). **TLS** flag stored but **not implemented** (log + skip connect if tls=y). Fixed topics: `dualkey/button/{0,1}/action` (**PRESS**), `dualkey/led/{0,1}/state` (**ON**/**OFF**, retain on LED).
 - **`mqtt-http` thread** — listens on STA **:80** with **`SO_BINDTODEVICE`**; GET form / POST save → `settings_save_subtree`; **303** to **`/?saved=1`**.
-- **Button path** — after `dualkey_led_toggle_key`, `dualkey_mqtt_publish_press` + `dualkey_mqtt_publish_led` when not provisioning. **Auto-off** publishes **OFF** via `dualkey_mqtt_publish_led` from `led_app.c`.
+- **Button path** — after `dualkey_led_toggle_key`, `dualkey_mqtt_publish_press` + `dualkey_mqtt_publish_led` when not provisioning.
 
 **Kconfig / heap:** `CONFIG_HEAP_MEM_POOL_ADD_SIZE_GETADDRINFO` is not user-settable in Zephyr 4.4 — rely on raised **`CONFIG_HEAP_MEM_POOL_SIZE`** (build may enforce a minimum, e.g. **81984**). **`CONFIG_ZVFS_OPEN_MAX`** raised (HTTP listen + MQTT + DNS sockets).
+
+**Lessons (plan vs first code, worth not rediscovering):**
+- **`CONFIG_HEAP_MEM_POOL_ADD_SIZE_GETADDRINFO` in `prj.conf`:** CMake/Kconfig rejects it as “not directly user-configurable” — only indirect via **`DNS_RESOLVER`** + **`POSIX_API`** / heap sums; fix is a higher **`CONFIG_HEAP_MEM_POOL_SIZE`**, not a manual add-size line.
+- **`struct mqtt_client` credentials:** **`user_name`** and **`password`** are **`struct mqtt_utf8 *`**, not embedded fields — use static **`struct mqtt_utf8`** objects whose **`.utf8` / `.size`** point at buffers; **`NULL`** means no user/password. If password is set without username, omit password (brokers and the library expect a user when auth is used).
+- **STA “has IP” for app logic:** Prefer **`NET_ADDR_ANY_STATE`** (or equivalent) once DHCP is in play — **`NET_ADDR_PREFERRED`** can lag while the address is still **TENTATIVE** (DAD), so MQTT/HTTP workers sleep longer than needed; see **findings digest** row **MQTT / HTTP “no IPv4” vs DHCP tentative**.
+- **HTTP config HTML:** A single **`snprintk`** into a small stack buffer truncates long escaped form values and triggers **`-Wformat-truncation`** — use **≥ ~2 KiB** for the page fragment or stream the page with several **`send_str`** chunks.
+- **Plan’s `NET_EVENT_L4_*`:** Optional; **polling STA + message queue** in a dedicated thread is enough for v1, at the cost of reacting on the thread’s sleep/poll cadence rather than immediately on L4 events — if you need instant connect/disconnect hooks, add net-mgmt callbacks later.
 
 ---
 
@@ -1077,7 +1194,29 @@ The `apsta_mode` sample works because it **never calls `esp_wifi_start()` more t
 
 **Fix:** **`dualkey_hid.c`** starts legacy connectable advertising only if **`dualkey_hid_is_bonded()`** or BT re-pair mode is active (**`hid_eligible_for_connectable_adv()`**). **`hog_conn.c`** defers adv restart after disconnect only when bonded (or pairing); **`hid_connected`** stops advertising once the HID ACL is accepted; pairing-mode timeout no longer restarts adv without a bond. **`hog_conn`** includes **`dualkey_hid.h`** for **`dualkey_hid_is_bonded()`**.
 
-**Update (2026-04-15):** STA join logic lives in **`dualkey_wifi_sta.c`** (no policy). **`app_coordinator.c`** runs a boot state machine (**`CONFIG_DUALKEY_WIFI_BOOT_DELAY_MS`** then **`CONFIG_DUALKEY_WIFI_BOOT_IPV4_TIMEOUT_MS`**): if NVS has a saved SSID, it issues **`dualkey_wifi_sta_connect_saved()`**; on IPv4 timeout it commands **`dualkey_led_set_wifi_degraded(true)`** (yellow Wi‑Fi pixel until IPv4 or cancel). Provisioning start calls **`wifi_boot_cancel()`** so the coordinator remains the only place that decides boot vs session behavior.
+**Update (2026-04-15):** STA join logic lives in **`dualkey_wifi_sta.c`** (no policy). **`app_coordinator.c`** runs a boot state machine (**`CONFIG_DUALKEY_WIFI_BOOT_DELAY_MS`** then **`CONFIG_DUALKEY_WIFI_BOOT_IPV4_TIMEOUT_MS`**): if NVS has a saved SSID, it issues **`dualkey_wifi_sta_connect_saved()`**; on IPv4 timeout it sets **`s_wifi_boot_yellow_latch`** (yellow Wi‑Fi pixel in **`connectivity_led_apply()`** until IPv4 or cancel). Provisioning start calls **`wifi_boot_cancel()`** so the coordinator remains the only place that decides boot vs session behavior.
+
+**Update (2026-04-16):** Connectivity **RGB policy** (Wi‑Fi + BT pixels) moved fully into **`app_coordinator.c`** (**`connectivity_led_apply()`**); **`led_app`** only renders commanded **`dualkey_led_set_connectivity_pixels`** + modals + key dim — no net/HID queries in **`led_app.c`**.
+
+**Update (2026-04-16):** With **`CONFIG_DUALKEY_LED_COMMAND_TRACE`**, **`connectivity_pixels`** was logged **every main-loop tick** (~50 ms) — console flood. Trace now logs **only when Wi‑Fi/BT RGB values change** (edge-triggered).
+
+### Provisioning starts but does not complete (2026-04-16)
+
+**Symptom:** Espressif provisioning session no longer reached success (worked on earlier trees).
+
+**Likely cause:** **`connectivity_led_apply()`** ran every coordinator iteration (~50 ms) even while **`esp_prov_run_logged()`** held SoftAP+BLE — STA **`net_mgmt(WIFI_IFACE_STATUS)`**, **`dualkey_wifi_sta_ipv4_ready()`**, etc. contend with the same Wi‑Fi driver / RF as provisioning.
+
+**Fix:** Skip **`connectivity_led_apply()`** while **`app_provisioning_is_busy()`** or **`dualkey_hid_pairing_mode_active()`** (modal LEDs already driven by **`dualkey_led_set_provisioning` / `dualkey_led_set_bt_pairing`**). Resume normal connectivity polling on the next main-loop iteration after the session ends.
+
+### SoftAP unreliable when STA was connected (2026-04-16)
+
+**Symptom:** User reported SoftAP side of provisioning not working (session not completing / AP not usable).
+
+**Likely cause:** **`NET_REQUEST_WIFI_DISCONNECT`** returns before the ESP32 STA has fully left the BSS; **`NET_REQUEST_WIFI_AP_ENABLE`** then races and SoftAP may not come up cleanly in APSTA.
+
+**Fix:** **`dualkey_wifi_sta_prepare_for_provisioning()`** — disconnect STA, then poll up to **2 s** until **`dualkey_wifi_sta_associated()`** is false (called from **`esp_prov_run_logged()`** before **`esp_prov_run()`**).
+
+**Correlation logs (2026-04-16):** **`LOG_INF("Configuring Wi-Fi: …")`** at every STA reconfigure path (**`dualkey_wifi_sta`**, boot **`connect_saved`**, post-provision workqueue, prepare for SoftAP). Optional **`CONFIG_DUALKEY_LOG_LED_CONNECTIVITY_EACH_FRAME=y`** — **`LOG_INF("LED: connectivity_pixels …")`** every coordinator tick to align timestamps with Wi‑Fi lines.
 
 **Second session BLE churn (2026-04-14):** If the user starts provisioning again while the STA is still on the home network from the previous run, **BLE + SoftAP + STA** coexistence can produce rapid **HCI 0x13** disconnects until session timeout. Mitigation: **`NET_REQUEST_WIFI_DISCONNECT`** on the STA interface at the start of **`esp_prov_run_logged()`** (after canceling deferred STA connect).
 
@@ -1088,6 +1227,288 @@ The `apsta_mode` sample works because it **never calls `esp_wifi_start()` more t
 **Root cause:** **`-141`** is **`PSA_ERROR_INSUFFICIENT_MEMORY`** (`psa/crypto_values.h`) — **`mbedtls_ecdh_compute_shared`** → **`mbedtls_ecp_mul`** failed because the **PSA / mbedTLS path could not allocate** (kernel heap or PSA-internal pool), not because PoP or Curve25519 math was wrong.
 
 **Fix / direction:** Raise **`CONFIG_HEAP_MEM_POOL_SIZE`** (watch **`dram0_0_seg`** link limit), or defer heavy heap users (e.g. MQTT, extra sockets) until after provisioning; reduce concurrent Wi‑Fi scan/AP load if **`k_malloc`** failures appear elsewhere. **`esp_prov_sec1.c`** logs a dedicated line when **`err == PSA_ERROR_INSUFFICIENT_MEMORY`**.
+
+### Product spec: HA MQTT — trigger vs binary sensor (2026-04-16)
+
+**Context:** The spec had pointed readers at MQTT Light / MQTT Button. Firmware only **publishes** (no `command_topic`). Intended use: **`PRESS`** on `dualkey/button/{n}/action` as an **automation trigger**; retained **`ON`**/**`OFF`** on `dualkey/led/{n}/state` as a **bistable** readout (**MQTT binary sensor**), not remote LED control from HA.
+
+**Fix:** **`references/product_spec.md`** rewritten table + RGB note; references links → binary sensor + MQTT trigger. **`dualkey_mqtt.h`** one-line comment aligned.
+
+### Product spec: LED — brightness vs hue (2026-04-16)
+
+**Direction:** Physical WS2812 feedback is **synaptic** for the **bistable** toggle (**brightness**: dim vs bright per key). **Colour** is **connection status** (Wi‑Fi / BT pixels, G/Y/R). MQTT carries only logical **ON**/**OFF**, not hue.
+
+### Wi‑Fi credentials not persisted after provisioning (2026-04-16)
+
+**Symptom:** After a successful Espressif provisioning session, **`esp_wifi_get_config`** / **`dualkey_wifi_sta_has_saved_credentials()`** still showed no STA profile after reboot.
+
+**Root cause:** Zephyr **`esp32_wifi_connect()`** returns **`-EALREADY`** when the driver STA state is already **CONNECTING** or **CONNECTED**, and returns **before** **`esp_wifi_set_config()`**. In that case the new SSID/PSK never reached NVS.
+
+**Fix (app):** **`dualkey_wifi_sta.c`** calls **`esp_wifi_set_config(ESP_IF_WIFI_STA, …)`** (same fields as the driver) **before** **`NET_REQUEST_WIFI_CONNECT`**, so the profile is stored even if **`net_mgmt` connect** hits the early-return path.
+
+### Wi‑Fi LED stuck red / yellow with working DHCP (2026-04-16)
+
+**Symptom:** STA had a routable IPv4 from DHCP, but the Wi‑Fi pixel stayed **red** (or boot left **degraded** yellow) until long after association.
+
+**Root cause:** **`net_if_ipv4_get_global_addr(..., NET_ADDR_PREFERRED)`** returns **NULL** while the address is still **`NET_ADDR_TENTATIVE`** (common right after DHCP Offer/Ack). LED and **`wifi_boot_poll`** both treated that as “no IPv4 yet.”
+
+**Fix:** Use **`NET_ADDR_ANY_STATE`** for the global (non–link-local) IPv4 check in **`dualkey_wifi_sta_ipv4_ready()`**; coordinator policy uses that helper for green / clearing boot yellow latch instead of **`NET_ADDR_PREFERRED`** alone.
+
+### Credential save must be immediate, not deferred (2026-04-15)
+
+**Symptom:** After provisioning, credentials were only persisted 1.5 s later inside a deferred work item. If the device rebooted or lost power before the work fired, credentials were lost and the next boot saw "no saved credentials."
+
+**Root cause:** `esp_prov_session.c` did `memcpy` + `k_work_reschedule` — the **entire** persist-and-connect was in the deferred handler. Nothing was saved to flash synchronously.
+
+**Fix:** Added `dualkey_wifi_sta_save_credentials()` — a save-only API that writes to Zephyr `wifi_credentials` (settings/flash). It is called **immediately** inside the `ESP_PROV_OK` case, before the deferred connect. The deferred work still handles the connect 1.5 s later (needed for APSTA teardown), but credentials are already in flash.
+
+### Provisioning ends with `result=1` (cancel) seconds after BLE adv — no user action (2026-04-16)
+
+**Symptom:** Log shows **`Provisioning controller: routine exited (result=1)`** (~cancel) a few seconds after **`BLE provisioning advertising`**, with no **`Cancel: short press`** line.
+
+**Root cause:** **`CONFIG_ESP_PROV_USER_CANCEL_COOLDOWN_MS=0`** made **`esp_prov_user_cancel_may_run()`** return **`true` unconditionally**, skipping the **`s_user_cancel_ok_after_ms < 0`** guard. While that flag is **-1** (before SoftAP+HTTP+DNS+BLE “session ready”), GPIO **`esp_prov_cancel_isr()`** could still run — e.g. noise on BOOT after long-hold start — and abort the session.
+
+**Fix:** **`esp_prov_user_cancel_may_run()`** in **`esp_prov_run.c`**: always return **false** when **`s_user_cancel_ok_after_ms < 0`**; only then apply cooldown vs immediate-after-ready.
+
+### Zephyr logging policy — per-subsystem levels + milestones (2026-04-16)
+
+**Context:** Single `CONFIG_LOG_DEFAULT_LEVEL` did not match the product split between integrator-visible provisioning milestones and developer HTTP/packet noise.
+
+**Direction:** Six **`CONFIG_DUALKEY_LOG_LEVEL_*`** symbols (provisioning, pairing, MQTT, BLE HID, app controller, platform); each `.c` uses `#define LOG_LEVEL` before `log.h` and `LOG_MODULE_REGISTER(name)` without a second argument. **`CONFIG_LOG_MAX_LEVEL=4`** is the compile ceiling. Core provisioning INF lines (**started / done / cancel / timeout**) no longer depend on **`ESP_PROV_DIAG_LEVEL`**; diagnostics still gate PDU extras. **`printk`** prov probes were replaced with **`LOG_DBG`**. HTTP per-request and SoftAP DHCP detail in **`esp_prov_run.c`** were demoted to **DBG**; high-signal transport/listen lines stay **INF**. Post-provision **`dualkey_wifi_sta_mark_post_prov_ipv4_pending()`** + **`try_log_post_prov_ipv4_once()`** emit one **INF** with ip/mask/gw. Coordinator emits rate-limited **WRN** when saved credentials exist but STA is not associated.
+
+### BLE PoP (sec1) regression — stack + connect bookkeeping (2026-04-29)
+
+**Symptom:** Espressif app fails **proof of possession** on **BLE** again after Zephyr/crypto churn; journal already documents **`sec1 verifier mismatch`** (real PoP mismatch), **`compute_shared -141`** (heap), and **BT RX WQ** overflow (bogus crypto / crashes).
+
+**Root cause / direction:** Reconfirmed **`esp_prov_sec1.c`** PoP path unchanged vs older “working” commits; likely **BT RX thread stack** still marginal with **TF‑PSA / mbedTLS** depth, compounded by **`work[512]`** on the same stack as **`esp_prov_sec1_process_session()`** in **`prov_write_ep()`**. **`ble_had_central_link = true`** was set **before** **`esp_prov_sec1_transport_open()`** — if RNG init fails and we disconnect, the flag stayed **true**, skewing idle-after-disc logic.
+
+**Fix:** Move GATT decrypt scratch to **`s_prov_gatt_work[RSP_MAX]`** (file scope). Set **`ble_had_central_link`** only **after** successful **`transport_open`**, clear on RNG failure. Static scratch adds **512 B** `.bss` — reduce **`CONFIG_BT_RX_STACK_SIZE`** by **512** (to **11776** here) so net DRAM stays within **`dram0_0_seg`**. Larger stacks (e.g. **16 KiB**) overflow DRAM on this board + `prj.conf`. When debugging, watch for **`sec1 verifier mismatch`** vs **`compute_shared`** / **`ecdh_gen_public`** / **`reject len=… offset=…`**.
+
+### Provisioning buffers to heap + transport-aware bring-up (2026-04-29)
+
+**Symptom / context:** Provisioning, BT re-pair, and normal operation are mutually exclusive by product policy, and within provisioning **BLE and SoftAP transports are mutually exclusive** once the phone has chosen one. Despite that, every **`K_THREAD_STACK_DEFINE`** and every module-scope **`static uint8_t`** array in the provisioning module was permanent **`.bss`** (BLE-only sessions paid for HTTP+DNS scratch + worker stack; SoftAP-only sessions paid for the BLE GATT static buffers). Combined with the recent **BLE PoP** stack work, this kept us close to **`dram0_0_seg`** ceilings.
+
+**Root cause / direction:** Largest fixed footprint was the **prov-http** worker carrying **~13.5 KiB** of stack locals (`hdr` ~601 B + `body` 4096 B + `resp` ~4696 B + a 4096 B `work[]` in each of `prov-config` / `prov-scan`), plus four **512 B** BLE GATT response/scratch arrays in `.bss` (`rsp_scan` / `rsp_sess` / `rsp_cfg` / `s_prov_gatt_work`). Selection of BLE happened on the **GATT connect** callback, so a phone that opened a BLE link but never wrote anything still committed the device to BLE; SoftAP could not be reached on a separate device until that phone disconnected.
+
+**Fix:**
+- **HTTP per-session scratch on the heap.** New **`struct prov_http_scratch { hdr, body, resp, work }`** allocated by **`esp_prov_routine_run()`** with **`k_malloc()`** and shared by `prov-config` / `prov-scan` (one **`work`** field instead of two duplicate stack locals). Freed at session teardown or earlier when **BLE wins** (see below). On alloc failure → **`ESP_PROV_ERR_NO_MEM`** with full unwind through the existing `cleanup_sock` / `cleanup_ap` chain.
+- **BLE GATT context on the heap.** Replaced **`rsp_scan/rsp_sess/rsp_cfg/s_prov_gatt_work`** statics with **`struct prov_ble_ctx`** allocated in **`esp_prov_ble_start()`** and freed in **`esp_prov_ble_stop()`** after **`bt_gatt_service_unregister()`**. **`rsp_buf_for_ep()`** / **`rsp_len_for_ep()`** resolve fields from a file-scope **`s_ble_ctx`** pointer; if the alloc failed (or the service is being torn down) the helpers return **NULL** and the GATT callback fails closed with **`BT_GATT_ERR(BT_ATT_ERR_UNLIKELY)`**. SoftAP can still proceed without BLE.
+- **Transport selection moved to first protocomm WRITE.** **`esp_prov_try_select_ble()`** now runs from **`prov_write_ep`** on the first non-prepare WRITE to **`EP_SCAN`** / **`EP_SESS`** / **`EP_CFG`**; **`EP_VER`** (proto-ver) does not engage, mirroring SoftAP where **`http_req_is_provisioning()`** also skips proto-ver. A bare BLE connect (or a phone that only reads proto-ver) no longer commits the device — SoftAP stays reachable from another device until one side actually writes a real protocomm message. Selection-rejected writes return **`BT_GATT_ERR(BT_ATT_ERR_UNLIKELY)`** and disconnect the central, same outcome as the previous connect-time rejection.
+- **Loser tear-down is synchronous.** On **BLE wins**, **`softap_shutdown_work_fn`** now extends past `prov_shutdown_prov_sockets()` to **`k_thread_join`** **`prov-http`** (10 s) + **`prov-dns`** (5 s) and **`k_free`** the HTTP scratch; both joins are idempotent so routine teardown re-runs safely. On **SoftAP wins**, **`esp_prov_ble_stop()`** unregisters the GATT service and **`k_free`**s **`s_ble_ctx`**.
+- **Shrunk prov-http stack.** With the HTTP scratch off-stack, **`CONFIG_ESP_PROV_HTTP_WORKER_STACK_SIZE`** default dropped from **16384** (prj.conf override) to **6144** (Kconfig default; override removed in **`prj.conf`**). Net DRAM: roughly **~10 KiB stack saved** + **~2 KiB BLE `.bss` saved**, traded for **~13.5 KiB transient heap** during the SoftAP HTTP path and **~2 KiB transient heap** during the BLE path (mutually exclusive after selection).
+- **Heap pool not raised.** **`CONFIG_HEAP_MEM_POOL_SIZE=81984`** already covers Wi‑Fi+BT+mbedTLS peaks (this journal: `compute_shared -141` was traced to heap, not PoP). The transient demand fits within existing headroom; raise only if `k_malloc` ERR lines appear.
+
+**Tradeoff / why no `DYNAMIC_THREAD`:** Heap-allocated thread stacks via **`CONFIG_DYNAMIC_THREAD`** are marked **`select EXPERIMENTAL`** in **`zephyr/kernel/Kconfig`**, so the better fit (one stack region shared by mutually exclusive prov / pair / normal threads) is not available without opting into experimental kernel features. This plan deliberately stays on **`K_THREAD_STACK_DEFINE`** and only moves **buffers** to the heap + skips creating loser-transport allocations once selection happens. **`mqtt_http`** / **MQTT** thread teardown and trimming the always-on knobs (**`SYSTEM_WORKQUEUE_STACK_SIZE`**, **`BT_RX_STACK_SIZE`**, **`NET_PKT_*_COUNT`**) are deferred tiers, not in this change.
+
+**When debugging:** look for **`HTTP scratch alloc … failed`** (route returns **`ESP_PROV_ERR_NO_MEM`**) and **`BLE prov: ctx alloc … failed`** (BLE transport unavailable for this session, SoftAP still proceeds). Two consecutive provisioning sessions should net **`k_malloc`** count == **`k_free`** count at idle.
+
+### sec1 CTR-DRBG pre-seed in calm RF window (2026-04-29)
+
+**Symptom:** Espressif app connects over BLE, device logs **10× `ctr_drbg_seed err -52`** then **`BLE: sec1 transport_open failed (RNG) — disconnecting central`**. Session sits idle until **wall-clock cancel** at **5 min**. Output sometimes only flushes after **`Ctrl+C`** in **`west espressif monitor`** — that part is documented USB-Serial/JTAG buffering, not a hang.
+
+**Root cause:** **`esp_prov_sec1_transport_open()`** is called from **`ble_connected`** on the **BT RX** thread the moment a phone connects. **`rng_ensure()`** then asks **`mbedtls_entropy_func`** to seed CTR-DRBG **while SoftAP HTTP/DNS is still pumping packets and BT is consuming entropy** for connect-time bookkeeping (random RPA / coex). Under that contention the entropy source returns **0 bytes** and seeding fails with **-52** (`MBEDTLS_ERR_ENTROPY_SOURCE_FAILED`). The 10 retries × 20 ms sleep don’t recover within the connect window — they all see the same starved source. Earlier journal entry **“BLE sec1: `ecdh_gen_public -141` after CSRNG-only DRBG seed (2026-04-16)”** documents why we cannot just swap the seed source: **`sys_csrand_get`**-only seeding regressed the PSA/MPI ECDH path. So the source must stay **`mbedtls_entropy_func`**; only the **timing** of the seed can move.
+
+**Fix:** New **`esp_prov_sec1_rng_prewarm()`** wraps **`rng_ensure()`** under the existing **`sec1_crypto_mu`**. **`esp_prov_routine_run()`** calls it **right after the 2 s “RF/coexistence settle” sleep** and **before AP enable / scan / `esp_prov_bt_enable` / BLE adv** — at that point HID adv is suspended, no BLE central is connected, no Wi‑Fi scan is in flight, no protocomm traffic exists, so the entropy source delivers. **`rng_ensure()`** is one-shot (**`if (s_rng_ok) return 0;`**), so the later **`transport_open()`** from **`ble_connected`** (BT RX thread) and from **`http_handle_client → ensure_session`** (prov-http thread) skip the seed entirely and only set the per-session id. On prewarm failure we log a **WRN** and continue — the existing **`transport_open`** retry path is preserved unchanged.
+
+**Why it is safe:** Identical seed source (**`mbedtls_entropy_func` + `s_entropy`**) and identical CTR-DRBG context — only the **wall-clock when the seed runs** changed. Same mutex, same one-shot semantics, no PSA path touched, so the **2026-04-16 -141 regression** does not apply. Idempotent: extra calls cost a single mutex lock + early return.
+
+**When debugging:** the new INF line **`sec1: CTR-DRBG seeded in calm window (BLE/HTTP transport_open will reuse)`** appears once per session right after the 2 s sleep. If you see **`sec1: RNG prewarm failed in calm window`**, the device is still entropy-starved at idle — different bug, look at the **`ENTROPY_GENERATOR`** driver / hw_rng wiring, not at protocomm.
+
+### MQTT + mqtt_http are operation-only — coordinator owns lifecycle (2026-04-29)
+
+**Symptom:** Second provisioning session (after a successful first one + STA reconnect + MQTT/HTTP up) flooded the log with **`esp32_wifi_adapter: memory allocation failed`** as soon as SoftAP came online; SoftAP could not service HTTP requests despite **DHCP OK**, BLE links churned with disconnect reason **`0x13`** (`Remote User Terminated Connection`).
+
+**Root cause / direction:** **`dualkey_mqtt`** and **`mqtt_http`** worker threads were unconditionally created at boot and only **soft-gated** on **`sta_has_ipv4()`** — they idled when STA went down for provisioning, but the **broker socket** (TCP, MQTT) and the **listen socket on STA :80** (TCP, mqtt_http) were closed only on the next loop turn after STA disconnect (≤1 s for HTTP; for MQTT only via the disconnect/abort path). Combined with the vendor Wi‑Fi adapter buffer pool being already pressed by the STA → SoftAP mode flip, that small lingering window plus the ongoing MQTT broker reconnect attempts contended for the same internal heap that **`esp32_wifi_internal_set_mode(WIFI_MODE_AP)`** needed. Architecturally these are **operation-mode** services — they have **nothing to do with provisioning** and should not even be alive while the device is in provisioning or BT re-pair.
+
+**Fix:**
+- **Stoppable workers.** **`dualkey_mqtt_start/stop`** (replacing **`dualkey_mqtt_init`**) and **`mqtt_http_start/stop`** (replacing **`mqtt_http_init`**) added in **`src/dualkey_mqtt.[ch]`** and **`src/mqtt_http.[ch]`**. Each has a private **`atomic_t s_running`** (CAS-guarded, idempotent) and **`atomic_t s_stop_req`**; the worker loop checks the stop request between iterations. Stop also wakes the blocking site so join is bounded: **MQTT** calls **`mqtt_abort()`** to close the broker socket and unblock **`zsock_poll`**; **mqtt_http** shortens the inner **`zsock_poll`** timeout to **500 ms** so the worker exits, closes the listen socket, and joins within ½ s.
+- **Coordinator owns the boundary.** **`app_coordinator_on_provisioning_started/finished()`** stop services on entry and start them on exit (only if BT re-pair isn’t active). BT re-pair is edge-detected in **`app_coordinator_iteration` → `pairing_mode_track()`** so all exit paths (gesture cancel, **`smp_timeout_fn`**, post-pair **`pairing_success_led_off_work_fn`**) are handled uniformly without sprinkling hooks across **`hog_conn.c`**. Coordinator starts the services once at the end of **`app_coordinator_init()`**; **`main.c`** no longer touches them directly.
+- **Subsystems stay decoupled.** Neither **`dualkey_mqtt`** nor **`mqtt_http`** know about provisioning or pairing: the existing publisher-side guard (**`app_provisioning_is_busy()`** in **`may_publish()`**) is now redundant but kept as a belt‑and‑braces (button events are processed slightly before the stop transition). When the coordinator restarts them and STA still lacks IPv4, the workers self-idle on **`sta_has_ipv4()`** the same as before — restart cost is just a thread create.
+
+**Why this matters beyond the heap symptom:** Even if Wi‑Fi adapter heap headroom changes, the architectural rule (`MQTT/mqtt_http run during operation; nothing else`) is what we want product-wise. Provisioning gets a clean radio: no STA broker reconnect attempts, no STA-bound TCP listener, no DNS lookups for the broker hostname during the window the radio is being reconfigured.
+
+**When debugging:**
+- Two log INF lines mark each transition: at provisioning entry the **`dualkey-mqtt`** and **`mqtt-http`** threads should disappear from **`kernel threads`**; at exit they reappear. If they don’t, check the **`s_running`** CAS path (a missed start because previous stop didn’t set running=0 → **`atomic_cas(0, 1)`** fails silently).
+- Worst-case stop latency: MQTT ≈ time to abort the broker socket + one loop cycle; mqtt_http ≤ 500 ms. If a stop takes longer, the join is in **`K_FOREVER`** by design — log surrounding the call to spot a stuck mbedTLS / TLS handshake (the current build is non-TLS, so this should not happen).
+- The `esp32_wifi_adapter: memory allocation failed` flood, if it returns, is no longer caused by these subsystems — look at vendor driver state on STA→SoftAP mode flip and at the **`esp_wifi_internal`** buffer counters instead.
+
+### SoftAP regression: prov scratch on heap starved Wi-Fi adapter (2026-04-29)
+
+**Symptom:** Phone joins **`PROV_DualKey`** SoftAP, completes DHCP (e.g. allocated **192.168.4.10**), then provisioning **times out**. Console floods with **`<err> esp32_wifi_adapter: memory allocation failed`** for tens of seconds; HTTP requests on **192.168.4.1:80** never make it through. BLE peers cycling **connect → disconnect reason 0x13** in <500 ms each. Reproduces every session even when STA was never associated. HEAD commit message at the time was self-aware: **`Provisioning: BT working. SoftAP not.`**
+
+**Root cause:** Earlier RAM optimization (journal: *"Provisioning buffers to heap + transport-aware bring-up (2026-04-29)"*) moved per-session provisioning scratch onto the kernel heap:
+- **`prov_http_scratch`** (~13.5 KiB: `hdr` 601 B + `body` 4096 B + `resp` 4696 B + `work` 4096 B), `k_malloc`'d at the top of **`esp_prov_routine_run()`**.
+- **`prov_ble_ctx`** (~2 KiB: `rsp_scan` / `rsp_sess` / `rsp_cfg` / `work`, 4 × 512 B), `k_malloc`'d in **`esp_prov_ble_start()`**.
+
+Both allocations come from **`CONFIG_HEAP_MEM_POOL_SIZE=81984`** — the same pool that **`esp_wifi`** uses via **`wifi_malloc`** in `modules/hal/espressif/components/esp_wifi/esp32s3/esp_adapter.c` (`esp_wifi_malloc_func` → **`k_malloc`** when `ESP_WIFI_HEAP_SYSTEM`). With ~15.5 KiB of the pool committed for the duration of the session, plus BT host bookkeeping, sec1 mbedTLS contexts, prov-scan cache, and DHCP/Net stacks active, the Wi‑Fi adapter ran out of headroom for the burst of RX bufs needed when a STA / SoftAP client associated. Every dropped packet meant the phone could not finish TCP handshake on `:80`.
+
+LKG commit **`3981b0f`** ("Button Cancellation Working") had **all four** scratch areas on the **prov-http worker stack** + **`.bss`** statics — none of them touched the heap pool, so the Wi‑Fi adapter kept its full budget. Previous note ("Heap pool not raised. ... raise only if k_malloc ERR lines appear") underestimated the demand: the `ERR` lines did appear, just from the vendor driver and not labeled "k_malloc".
+
+**Fix:** Surgical revert of the heap migration only; everything else from the recent provisioning work (RNG prewarm, BLE selection on first WRITE, MQTT/HTTP coordinator-owned lifecycle) stays.
+
+- **`src/esp_prov/esp_prov_run.c`**: deleted **`struct prov_http_scratch`** + **`s_http_scratch`**. **`http_handle_client()`** has stack locals **`hdr[HTTP_HDR_MAX + 1]`**, **`body[HTTP_BODY_MAX]`**, **`resp[HTTP_HDR_MAX + HTTP_BODY_MAX]`**; the **`work[HTTP_BODY_MAX]`** scratch is declared inside the **`prov-config`** / **`prov-scan`** branches (mutually exclusive within one HTTP request). All **`k_malloc/k_free`** sites + the alloc-fail return path / `ESP_PROV_ERR_NO_MEM` were dropped. **`softap_shutdown_work_fn`** still **`k_thread_join`**s **`prov-http`** + **`prov-dns`** when BLE wins, so the scratch on the worker stack is reclaimed at the right moment.
+- **`src/esp_prov/esp_prov_ble.c`**: deleted **`struct prov_ble_ctx`** + **`s_ble_ctx`**. **`rsp_scan` / `rsp_sess` / `rsp_cfg` / `s_prov_gatt_work`** are file-scope **`.bss`** again; helpers **`rsp_buf_for_ep`** / **`rsp_len_for_ep`** read them directly. **`esp_prov_ble_start`** zeros the lengths instead of allocating; **`esp_prov_ble_stop`** no longer frees a context. **`prov_write_ep`** drops the **`work == NULL`** guard.
+- **`prj.conf`**: **`CONFIG_ESP_PROV_HTTP_WORKER_STACK_SIZE=16384`** restored (must hold the ~13.5 KiB scratch). **`CONFIG_ESP_PROV_DNS_STACK_SIZE`** trimmed from **16384 → 6144** (UDP responder + LOG_MODE_IMMEDIATE vfprintf only) to keep the DRAM budget balanced.
+- **`Kconfig`**: defaults flipped to match (HTTP 16384, DNS 6144) with help text documenting why moving the scratch back to the heap is wrong.
+
+**RAM impact (`esp32s3_devkitc/esp32s3/procpu`):**
+- **`dram0_0_seg`**: 386624 → 388664 B (97.38%) — net +2040 B (BLE 4 × 512 B back as `.bss`, HTTP stack +10 KiB cancels DNS stack -10 KiB). ~10 KiB free.
+- Heap pool peak demand: **~15.5 KiB lower during provisioning** — Wi-Fi adapter regains headroom.
+- HTTP scratch lifetime is unchanged: bound to the **`prov-http`** worker thread which exists only while the SoftAP transport is active (or until BLE wins and `softap_shutdown_work_fn` joins it).
+
+**Why not just bump `CONFIG_HEAP_MEM_POOL_SIZE`:** Heap pool comes from `dram0_0_seg`. With DRAM already at 96.87% before the bump, adding 16 KiB of pool overflows the segment (the previous 12 KiB free is consumed by the existing build, not available for pool growth). Reverting to stack/`.bss` is net **less DRAM** because `prov-http` stack and BLE statics are paid for either way (stack frames vs. `k_malloc` of the same size), while removing the heap demand returns the budget to **`wifi_malloc`** without a DRAM cost.
+
+**Lesson — when "move to heap" is wrong:** The ESP32 Wi-Fi adapter shares **one** Zephyr system heap with the application via **`esp_wifi_malloc_func → k_malloc`** (default, `ESP_WIFI_HEAP_SYSTEM`). Anything we **`k_malloc`** during provisioning competes for the same pool the driver needs for incoming Wi-Fi packets. Stack / `.bss` allocations do not. Until the project enables PSRAM (**`CONFIG_ESP_WIFI_HEAP_SPIRAM`** + a board with PSRAM) so the adapter can move to **`shared_multi_heap`**, large per-session provisioning scratch must stay off the system heap.
+
+**When debugging:** if `esp32_wifi_adapter: memory allocation failed` returns, the first thing to check is whether new code added a `k_malloc` of >1 KiB during the AP/BLE active window. Confirm by temporarily reverting the new alloc and re-running the same scenario; if the flood disappears, the alloc lives in the wrong heap.
+
+### SoftAP captive-portal observability promoted to INF (2026-04-29)
+
+**Context:** After the heap revert silenced the **`esp32_wifi_adapter: memory allocation failed`** flood, SoftAP provisioning still timed out: phone associated, DHCP allocated **192.168.4.10**, and then the console showed nothing — only the BLE adv churn (peer connect / disconnect reason **0x13**) from background BLE scanners. Question raised: *"Are we replying to Android's connection check properly?"* Could not be answered from the logs because every captive / DNS / HTTP RX path used **`LOG_DBG`** while **`CONFIG_DUALKEY_LOG_LEVEL_PROVISIONING=3`** (info), so the entire SoftAP request/response chain was invisible at the default level.
+
+**Direction (diagnostic, not behavioral):** Promote the four critical SoftAP-side events from **`LOG_DBG`** to **`LOG_INF`** in **`src/esp_prov/esp_prov_run.c`**. Captive-portal handling itself is unchanged — the same **`r204_captive`** body, the same **`captive_paths[]`** match list, the same root-probe shortcut.
+
+- **DNS RX** (line ~1086): `LOG_INF("DNS RX from %s ... qname=%s -> A 192.168.4.1")`. If this never appears after DHCP allocation, the phone never picked up our DHCPv4 DNS option (**`CONFIG_NET_DHCPV4_SERVER_OPTION_DNS_ADDRESS`**). If it appears with **`gstatic.com`** / **`connectivitycheck`** / **`apple.com`** etc., the captive-DNS poison is working.
+- **HTTP TCP accept** (line ~1545): `LOG_INF("HTTP TCP accept from %s:%u (SoftAP client)")`. Confirms the phone reached **192.168.4.1:80**. If DNS RX appears but accept doesn't, the phone resolved but never opened TCP — usually means it gave up on the captive check or routed through cellular instead.
+- **Captive 204 sent** (lines ~1228–1247): `LOG_INF("HTTP TX 204 captive (root probe GET /)")` and `LOG_INF("HTTP TX 204 captive (path=%s)")`. This is the direct answer to *"are we replying to Android's connection check?"* — if you see this line with **`/generate_204`** (Android), **`/hotspot-detect.html`** (iOS), **`/connecttest.txt`** or **`/ncsi.txt`** (Windows), the OS marked the network *Internet OK* and the Espressif app should be free to open **`/proto-ver`** next.
+- **`/proto-ver` GET** (line ~1265): `LOG_INF("HTTP RX GET /proto-ver (Espressif app reached protocomm)")`. Milestone: after this, **`esp_prov_try_select_softap()`** stops BLE provisioning (also INF: *"Provisioning: SoftAP transport selected"*) and the rest of the flow is sec1 + protocomm.
+
+**How to read the next log:**
+- `BLE peer connect → disconnect 0x13` cycles **with no DNS RX / HTTP accept** = phone associated to SoftAP but never made a Wi-Fi-side request. Most often the phone fell back to cellular because some other captive probe path failed (check the phone's *Network details*: "no internet"). At that point, look at coexistence and whether STA reassociates on its own.
+- `DNS RX qname=*.gstatic.com` → `HTTP TCP accept` → `HTTP TX 204 captive (path=/generate_204)` = captive flow is correct; if `/proto-ver` does **not** follow, the user hasn't opened the Espressif app yet (or it's hitting BLE first; check the BLE WRITE log).
+- `HTTP RX GET /proto-ver` → `Provisioning: SoftAP transport selected — stopping BLE provisioning` = success path; failures from here are sec1 / protocomm and have their own WRN/ERR.
+
+**Why DBG was not enough:** raising **`CONFIG_DUALKEY_LOG_LEVEL_PROVISIONING=4`** would surface these lines but also brings in everything else (per-byte hex previews, idle ticks, request-sizing math) and pushes us over the **`LOG_BUFFER`** budget on **`LOG_MODE_IMMEDIATE`** — already seen as `<wrn> net_if: Skipped N messages` during AP bring-up. The four promoted lines are session-rare (≤ 1 per phone action), so they don't hit the buffer ceiling.
+
+**No code-flow changes:** captive paths list, transport auto-select, stack vs heap layout, and the **`s_tls_probe_fd`** :443 close are unchanged from the previous entry. This is purely a logging-level change so future regressions in this area answer themselves.
+
+### idf_monitor host wedge -- garbage from non-ASCII LOG strings + LOG_MODE_IMMEDIATE byte interleave (2026-04-29)
+
+**Symptom:** `west espressif monitor` (Python idf_monitor on Windows) freezes mid-session. The PC console stops printing while the device keeps running fine. Pressing **Ctrl+C** sometimes "declogs" it, but eventually pyserial reports `ClearCommError failed (PermissionError(13, ...))` and the COM port is unrecoverable until the cable is unplugged. Volume of data is *not* the cause -- 115200 baud is trivial for any modern host. Reproducible.
+
+**Pattern in captured terminal output (`terminals/1.txt`):**
+- Every wedge happens at a line containing the string `BLE: advertising restarted -- phone can reconnect until session timeout` (previously `--` was an em-dash `\u2014`, UTF-8 `E2 80 94`).
+- At that exact line, idf_monitor's *own* banner `To exit from IDF monitor please use "Ctrl+]" or "Ctrl+C"` is spliced into the byte stream mid-line.
+- A `\uFFFD` replacement char follows, then the rest of the firmware string.
+- Other points in the log (e.g. line 142, 360, 443) show byte-level interleaving across threads, e.g. `<i[00:00:14.518,000] <inf> ...nf> esp_prov_ble: ...` -- one thread's `<inf>` token literally split between two threads.
+
+**Root cause:** Two interacting facts.
+1. **`CONFIG_LOG_MODE_IMMEDIATE=y`** writes each LOG_* line *synchronously from the caller context*. There is **no per-line atomicity** between threads; if a higher-priority thread runs while a lower-priority one is mid-line on the UART, the bytes interleave at the *byte* granularity. (The `Skipped N messages` warnings from `<wrn> net_if` are a separate symptom of the same byte-stream contention.)
+2. The most-frequent LOG strings contained **multi-byte UTF-8 characters** (em-dash `\u2014` 3 bytes, right-arrow `\u2192` 3 bytes, non-breaking hyphen `\u2011` 3 bytes, etc. -- 174 occurrences across `src/`). When a 3-byte UTF-8 sequence gets split across thread boundaries, the resulting byte stream contains *invalid* UTF-8: a leading byte without continuations, or continuation bytes without a leader. idf_monitor's Python pipeline (`serial.tools.miniterm` -> regex line splitter -> color filter -> panic-decode -> stdout) goes through several `.decode('utf-8', ...)` and regex passes; once it sees enough garbage in a row -- specifically `\xE2` followed by `[` (timestamp open-bracket) followed by `\x80\x94` later in the buffer -- one of those passes wedges. The wedge is *deterministic* on the em-dash because that string fires every ~1 s during BLE adv churn (every disconnect/restart cycle), guaranteeing eventual byte-split.
+
+The em-dash itself doesn't wedge a single time -- the boot-time `HID: no bond -- ...` line emits it once and the host parses it cleanly. The wedge needs *repeated* multi-byte UTF-8 emitted *frequently from one thread* while *another thread is also logging frequently*. That combination only existed once SoftAP was up: BT RX WQ ("BLE: advertising restarted") + DNS thread (`DNS RX from 192.168.4.10 ...`) + sys workqueue (`<wrn> net_if`) -- three threads logging concurrently, em-dash on the busiest one.
+
+**Fix:** Strip *all* non-ASCII characters from `src/**/*.{c,h}` (LOG strings *and* comments, just to be safe -- comments don't emit but tools sometimes copy comment bytes into __FILE__-like macros and we don't want to relitigate this). Replacements:
+- `\u2014` em-dash -> `--`
+- `\u2013` en-dash -> `-`
+- `\u2011` non-breaking hyphen -> `-`  (was used in "Wi-Fi" with U+2011 instead of `-`)
+- `\u2192` right-arrow -> `->`
+- `\u2194` left-right-arrow -> `<->`
+- `\u2264` <= -> `<=`
+- `\u201C\u201D` smart quotes -> `"`
+- `\u2026` ellipsis -> `...`
+- `\u00D7` multiplication -> `x`
+- `\uFEFF` BOM -> removed
+- 174 substitutions across 27 files, build size delta -52 bytes flash (ASCII shorter than UTF-8).
+
+**Why not fix `LOG_MODE_IMMEDIATE` itself:** Switching to `LOG_MODE_DEFERRED` (line-atomic) would also fix the wedge but trades cause/effect ordering for atomicity -- a panic right after a LOG line might land in the LOG buffer and never make it to the UART before the reset. With ASCII-only output, byte interleaving is still *ugly* (lines like `<i[00:00:14.518]<inf>...nf>`) but never produces *invalid* bytes that crash a host parser. Pure-ASCII byte-mixing degrades gracefully.
+
+**Lesson -- pure-ASCII firmware logs:** Even on a system that internally handles UTF-8 fine, the *receiving host pipeline* (idf_monitor, serial loggers, CI consumers) often has fragile UTF-8 handling. With `LOG_MODE_IMMEDIATE` (or any logging that doesn't serialize lines), multi-byte chars are an unforced error -- they will eventually split mid-sequence and produce invalid UTF-8 in the byte stream. **Stick to ASCII (`--`, `->`, `<=`, `...`)** in firmware log strings unless you've explicitly verified line-level atomicity end-to-end.
+
+**How to spot this regression next time:** in the host log, look for the pattern `<replacement-char>` followed by ASCII text *where a non-ASCII char was supposed to be*. If you see `\uFFFD`, the host has already been handed garbage -- check the LOG strings for any non-ASCII codepoint and remove it. A one-liner check: `python -c "import os; [print(p) for r,_,fs in os.walk('src') for f in fs if f.endswith(('.c','.h')) for p in [os.path.join(r,f)] if any(ord(c)>127 for c in open(p,'r',encoding='utf-8').read())]"`.
+
+**Confirmation (2026-04-29):** the same SoftAP repro that previously wedged at em-dash collision now runs end-to-end without a single console hang. Cited milestones from the post-fix run (`terminals/1.txt` ~lines 683-962):
+
+- `00:01:00.426` -- `HTTP TCP accept from 192.168.4.10:56058 (SoftAP client)`
+- `00:01:00.442` -- `HTTP TX 204 captive (path=/generate_204)` (Android marks Internet OK)
+- `00:01:01.899` -- `HTTP TCP accept from 192.168.4.10:56064` (Espressif app opens `/proto-ver` TCP)
+- `00:01:01.907` -- `Provisioning: SoftAP transport selected -- stopping BLE provisioning`
+- `00:01:17.034` -- `Provisioning done: ssid="Sttars" -- STA join in 1500 ms`
+- `00:01:21.093` -- `MQTT HTTP listening on STA :80` (back to normal operation)
+
+No `\uFFFD`, no `ClearCommError`, no idf_monitor banner injected mid-line.
+
+**Important side note -- the "SoftAP regression" reports were really host-side blindness:** the earlier 2026-04-29 entries ("SoftAP regression: prov scratch on heap starved Wi-Fi adapter", "SoftAP captive-portal observability promoted to INF") diagnosed device-side culprits (heap starvation, captive paths, socket binding) and applied genuine improvements. **But none of those was the reason the user saw "SoftAP gets stuck after DHCP".** The device was already serving 204 and `/proto-ver` correctly; the host just never *printed* those bytes because idf_monitor had already wedged on the first em-dash collision earlier in the BLE adv churn. With ASCII-only output the host pipeline survives, and the same firmware (with the heap revert + captive-portal INF logs from the previous entries) demonstrates a clean end-to-end run.
+
+**Triage rule for "X is stuck after Y" symptoms on this host:** before hypothesising device-side stalls, **count expected milestones in the printed log**. If you expect to see `HTTP TCP accept` / `HTTP TX 204 captive` / `HTTP RX GET /proto-ver` and you see *nothing* between two firmware events that should be ~ms apart, suspect the host pipeline (idf_monitor wedge, USB driver buffer, terminal regex) **before** firmware. A simple sanity check: tail the raw COM port with **`python -m serial.tools.miniterm --rts 0 --dtr 0 COM7 115200`** for 30 s while reproducing -- if miniterm prints lines that idf_monitor doesn't, the wedge is host-side.
+
+**Cleanup after fix (2026-04-29):** the `[H1]`/`[H2]`/`[H3]`/`[H4]` diagnostic instrumentation in `src/esp_prov/esp_prov_run.c` was removed once HG1 was confirmed; the unused `bound_specific` local in the HTTP listener path was dropped at the same time. The captive-portal `LOG_INF` lines (`DNS RX`, `HTTP TCP accept`, `HTTP TX 204 captive`, `HTTP RX GET /proto-ver`) initially stayed because they were useful for host-pipeline triage.
+
+**Update (2026-04-30):** after the host UTF-8 issue was fixed, those HTTP/captive/cached-scan lines became too chatty for normal product logs. Direction: demote internal HTTP accepts, captive 204, and cached scan-cache reuse to `LOG_DBG`; keep user-visible milestones at `LOG_INF` (SoftAP up, DNS/listen ready, transport selected, provisioning done/failure).
+
+---
+
+### Production overlay disabled stack-overflow detection (2026-04-29)
+
+**Symptom:** BT pairing failed silently (phone connects, no SMP completion) on builds produced with `-DEXTRA_CONF_FILE=production.conf`. Same source on a dev build worked.
+
+**Root cause:** `production.conf` set `CONFIG_STACK_SENTINEL=n`; `prj.conf` already had `CONFIG_STACK_CANARIES=n`. Both mechanisms disabled. `CONFIG_BT_RX_STACK_SIZE=11776` is marginal for sec1 Curve25519 + mbedTLS stack depth during `prov_write_ep` / SMP. A stack overflow corrupted state silently rather than faulting.
+
+**Fix:** Drop `CONFIG_STACK_SENTINEL=n` from `production.conf` -- sentinel stays on in all builds. Bump `CONFIG_BT_RX_STACK_SIZE` from 11776 to 12288 in `prj.conf` to close the margin gap.
+
+---
+
+### HID suspend / ACL drain lifted out of provisioning (2026-04-30)
+
+**Context:** `esp_prov_ble_start()` was calling `dualkey_hid_suspend_for_provisioning()` + `hog_wait_hid_acl_cleared()` and `esp_prov_routine_run()` was calling `dualkey_hid_resume_after_provisioning()`. This was a layering inversion: the provisioning subsystem owned the HID lifecycle.
+
+**Fix:** Both calls moved to `app_coordinator_on_provisioning_started()` and `app_coordinator_on_provisioning_finished()`. Provisioning now receives a clean BT stack from the coordinator and never touches HID directly.
+
+---
+
+### BLE prov auto-cancel after committed peer disconnects (2026-04-30)
+
+**Symptom:** After a BLE provisioning peer disconnected, the device kept the session open until the user pressed cancel.
+
+**Root cause:** `CONFIG_ESP_PROV_BLE_IDLE_AFTER_DISCONNECT_SEC` defaulted to 0 (off) since an early 0x13-churn regression where background scanners caused false cancels. The `esp_prov_try_select_ble()` committed-transport predicate was added later to gate against background scanners, but the default was never re-enabled.
+
+**Fix:** Default changed to 5 s. The cancel is only scheduled when `esp_prov_transport_choice() == ESP_PROV_TP_BLE` (committed), so background BLE scanners connecting and disconnecting without writing a protocomm endpoint are unaffected.
+
+---
+
+### prov LOG module consolidation (2026-04-30)
+
+Six log module banners (`esp_prov_run`, `esp_prov_ble`, `esp_prov_sess`, `esp_prov_shared`, `esp_prov_sec1`, `prov_ctrl`) consolidated to four: `prov_ble`, `prov_softap`, `prov_session`, `prov_pkt`. The new `prov_pkt` module owns `esp_prov_trace_app()` / `esp_prov_trace_note()` (moved to `src/esp_prov/esp_prov_trace.c`) so packet sniffing has a clean dedicated stream. All four modules still gate on `CONFIG_DUALKEY_LOG_LEVEL_PROVISIONING`.
+
+---
+
+### Wi-Fi retry should not re-request while STA is associating (2026-04-30)
+
+**Symptom:** Boot logs showed repeated `Wi-Fi: STA connect requested -- re-check in 3000 ms` plus `net_wifi_mgmt: Connection request failed (-120)` before DHCP eventually arrived. One trace even showed DHCP being received while a later connect request still reported `-120`.
+
+**Root cause:** The coordinator retried `dualkey_wifi_sta_connect_saved()` purely on a time cadence until IPv4 was ready. During the associate-to-DHCP window, Zephyr/ESP32 can report a connection already in progress (`-EALREADY` / `-120`), which is not a real failure. Treating it as failure set the yellow latch and generated unnecessary retries.
+
+**Fix:** `wifi_sta_offline_poll()` now checks `dualkey_wifi_sta_associated()` before calling `connect_saved()`. If STA is already associating, it arms the IPv4 watch and skips the duplicate request. Normal retry still runs later if the STA never associates or DHCP never completes.
+
+---
+
+### Post-provision Wi-Fi handoff gap can race normal retry (2026-04-30)
+
+**Symptom:** After provisioning success, a `Wi-Fi: STA connect requested` line appeared before `Resuming normal operation`. In the same window HID advertising resume failed with `-120`.
+
+**Root cause:** `app_coordinator_on_provisioning_finished()` cleared `s_prov_session_active` before finishing the modal-exit work (`dualkey_hid_resume_after_provisioning()` and `resume_normal_operation()`). That allowed the coordinator's normal cycle to run `wifi_sta_offline_poll()` during the handoff gap.
+
+**Direction:** Keep the provisioning gate active until HID resume and `resume_normal_operation()` complete. If provisioning left STA connected, the coordinator will stay quiet. If Wi-Fi goes bad after normal operation resumes, the existing retry loop handles it.
+
+---
+
+### Zephyr wifi_credentials is authoritative; ESP-IDF mirror is best-effort (2026-04-30)
+
+**Symptom:** SoftAP provisioning completed and logged `Wi-Fi: credentials saved (Zephyr wifi_credentials / settings)`, then the deferred STA join failed because `esp_wifi_set_config(STA)` returned `-EIO` and `dualkey_wifi_sta_connect_credentials()` aborted before issuing `NET_REQUEST_WIFI_CONNECT`.
+
+**Root cause:** The code treats the ESP-IDF STA config mirror (`esp_wifi_set_config`) as fatal even after the authoritative Zephyr `wifi_credentials` save succeeds. That mirror is useful for compatibility/migration, but it should not block the immediate join path.
+
+**Direction:** Keep `dualkey_wifi_sta_save_credentials()` as the authoritative store. Make `persist_sta_config_to_nvs()` best-effort in the post-provision connect path: warn if the ESP-IDF mirror fails, but continue to issue `NET_REQUEST_WIFI_CONNECT`.
+
+---
+
+### BLE provisioning discoverability and BT state visibility (2026-04-30)
+
+**Symptom:** The device logged `BLE provisioning advertising as "PROV_DualKey"` and later `BLE provisioning peer connected`, but the user could not reliably find a `PROV_DualKey` entity while scanning. Normal boot also had Wi-Fi state logs but no equivalent BT/HID state line unless advertising failed.
+
+**Root cause:** The provisioning full name is only in the scan response; the primary advertisement carries flags plus the 128-bit Espressif provisioning UUID. Generic scanners may not show the scan-response name consistently. Separately, normal HID advertising/no-bond state logs were gated or debug-level, leaving the product log Wi-Fi-heavy.
+
+**Direction:** Put a shortened provisioning name (for example `PROV_DK`) in the primary advertisement while keeping full `PROV_DualKey` in the scan response for the Espressif app. Add concise BT HID `LOG_INF` milestones for boot/resume/recovery: advertising when bonded, advertising off when no bond, and advertising restarted after recovery. Keep retry internals at `DBG`/`WRN`.
 
 ---
 

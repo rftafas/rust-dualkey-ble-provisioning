@@ -18,6 +18,7 @@
 #include <zephyr/bluetooth/conn.h>
 #include <zephyr/bluetooth/hci.h>
 #include <zephyr/kernel.h>
+#define LOG_LEVEL CONFIG_DUALKEY_LOG_LEVEL_PAIRING
 #include <zephyr/logging/log.h>
 #include <zephyr/settings/settings.h>
 #include <zephyr/sys/atomic.h>
@@ -27,7 +28,7 @@
 #include <esp_bt.h>
 #endif
 
-LOG_MODULE_REGISTER(hog_conn, CONFIG_LOG_DEFAULT_LEVEL);
+LOG_MODULE_REGISTER(hog_conn);
 
 static struct bt_conn *hid_conn;
 static atomic_t hid_adv_on;
@@ -36,11 +37,30 @@ static atomic_t pairing_mode;
 static struct k_work_delayable smp_timeout_work;
 /** Absolute uptime (k_uptime_get) deadline for BT re-pair mode; armed in hog_arm_pairing_session(). */
 static int64_t s_pairing_deadline_ms;
+/** When hog_arm_pairing_session() ran -- used to enforce DUALKEY_BT_PAIR_LED_MIN_MS after L2. */
+static int64_t s_pairing_mode_since_ms;
+
+static struct k_work_delayable pairing_success_led_off_work;
 
 static struct k_work_delayable adv_restart_work;
 static uint8_t adv_restart_retries;
 
 static void pairing_timer_reschedule(void);
+
+void hog_pairing_finalize(const char *cause)
+{
+	if (atomic_set(&pairing_mode, 0) != 0) {
+		dualkey_led_set_bt_pairing(false);
+		LOG_INF("BT pairing mode: ended (%s)", (cause != NULL) ? cause : "?");
+	}
+}
+
+static void pairing_success_led_off_work_fn(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	hog_pairing_finalize("success -- peer bonded");
+}
 
 static void adv_restart_work_fn(struct k_work *work)
 {
@@ -92,11 +112,8 @@ static void smp_timeout_fn(struct k_work *work)
 	const int64_t now = k_uptime_get();
 
 	if (now >= s_pairing_deadline_ms) {
-		LOG_INF("BT pairing: mode timeout — exiting re-pair mode (LED + advertising stopped; "
-			"long-hold key 1 again to cancel sooner next time)");
 		(void)k_work_cancel_delayable(&smp_timeout_work);
-		atomic_set(&pairing_mode, 0);
-		dualkey_led_set_bt_pairing(false);
+		hog_pairing_finalize("timeout");
 		hog_stop_adv_and_disconnect();
 		if (!atomic_get(&hid_suspended) && dualkey_hid_is_bonded()) {
 			int ar = hog_adv_start();
@@ -111,7 +128,7 @@ static void smp_timeout_fn(struct k_work *work)
 	}
 
 	if (hid_conn != NULL) {
-		LOG_WRN("BT pairing: SMP timeout — disconnect");
+		LOG_WRN("BT pairing: SMP timeout -- disconnect");
 		(void)bt_conn_disconnect(hid_conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
 		return;
 	}
@@ -174,7 +191,7 @@ static void hid_connected(struct bt_conn *conn, uint8_t err)
 		return;
 	}
 	if (atomic_get(&hid_suspended)) {
-		/* Do not disconnect: same ACL also carries the Espressif provisioning GATT —
+		/* Do not disconnect: same ACL also carries the Espressif provisioning GATT --
 		 * see journal "BLE prov drops immediately (HCI 0x16)".
 		 */
 		LOG_DBG("HID: ignore connection while provisioning (prov stack owns ACL)");
@@ -196,6 +213,7 @@ static void hid_connected(struct bt_conn *conn, uint8_t err)
 		LOG_WRN("bt_conn_set_security failed");
 	}
 	if (atomic_get(&pairing_mode)) {
+		LOG_DBG("BT pairing: peer connected -- waiting for SMP");
 		pairing_timer_reschedule();
 	}
 }
@@ -235,9 +253,23 @@ static void hid_security_changed(struct bt_conn *conn, bt_security_t level, enum
 		adv_restart_retries = 0U;
 		(void)k_work_cancel_delayable(&smp_timeout_work);
 		if (atomic_get(&pairing_mode)) {
-			atomic_set(&pairing_mode, 0);
-			dualkey_led_set_bt_pairing(false);
 			(void)settings_save();
+
+#if CONFIG_DUALKEY_BT_PAIR_LED_MIN_MS > 0
+			{
+				const int64_t now = k_uptime_get();
+				int64_t elapsed = now - s_pairing_mode_since_ms;
+				int64_t wait = (int64_t)CONFIG_DUALKEY_BT_PAIR_LED_MIN_MS - elapsed;
+
+				if (wait > 0) {
+					(void)k_work_reschedule(&pairing_success_led_off_work, K_MSEC((uint32_t)wait));
+				} else {
+					hog_pairing_finalize("success -- peer bonded");
+				}
+			}
+#else
+			hog_pairing_finalize("success -- peer bonded");
+#endif
 		}
 	}
 }
@@ -253,6 +285,7 @@ void hog_stop_adv_and_disconnect(void)
 	(void)k_work_cancel_delayable(&adv_restart_work);
 	adv_restart_retries = 0U;
 	(void)k_work_cancel_delayable(&smp_timeout_work);
+	(void)k_work_cancel_delayable(&pairing_success_led_off_work);
 	if (atomic_get(&hid_adv_on)) {
 		(void)bt_le_adv_stop();
 		atomic_set(&hid_adv_on, 0);
@@ -269,6 +302,7 @@ void hog_arm_pairing_session(void)
 	}
 
 	adv_restart_retries = 0U;
+	s_pairing_mode_since_ms = k_uptime_get();
 	s_pairing_deadline_ms = k_uptime_get() + (int64_t)CONFIG_DUALKEY_BT_PAIR_MODE_TIMEOUT_MS;
 	pairing_timer_reschedule();
 }
@@ -325,6 +359,7 @@ void hog_conn_init(void)
 {
 	k_work_init_delayable(&smp_timeout_work, smp_timeout_fn);
 	k_work_init_delayable(&adv_restart_work, adv_restart_work_fn);
+	k_work_init_delayable(&pairing_success_led_off_work, pairing_success_led_off_work_fn);
 
 	if (bt_conn_auth_cb_register(&hid_auth_cb) != 0) {
 		LOG_WRN("bt_conn_auth_cb_register failed");

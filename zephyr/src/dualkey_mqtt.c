@@ -12,17 +12,20 @@
 
 #include <zephyr/autoconf.h>
 #include <zephyr/kernel.h>
+#define LOG_LEVEL CONFIG_DUALKEY_LOG_LEVEL_MQTT
 #include <zephyr/logging/log.h>
+#include <zephyr/net/dns_resolve.h>
 #include <zephyr/net/mqtt.h>
 #include <zephyr/net/net_if.h>
 #include <zephyr/net/net_ip.h>
-#include <zephyr/posix/netdb.h>
-#include <zephyr/posix/poll.h>
-#include <zephyr/posix/sys/socket.h>
+#include <zephyr/net/socket.h>
 #include <zephyr/random/random.h>
 #include <zephyr/sys/util.h>
 
-LOG_MODULE_REGISTER(dualkey_mqtt, CONFIG_LOG_DEFAULT_LEVEL);
+LOG_MODULE_REGISTER(dualkey_mqtt);
+
+/** Wall-clock ms for Zephyr DNS resolver (dns_get_addr_info). */
+#define BROKER_DNS_TIMEOUT_MS 5000
 
 #define TOPIC_BTN0 "dualkey/button/0/action"
 #define TOPIC_BTN1 "dualkey/button/1/action"
@@ -46,7 +49,7 @@ static uint8_t s_tx[CONFIG_DUALKEY_MQTT_RX_TX_BUF];
 
 static struct mqtt_client s_client;
 static struct sockaddr_storage s_broker;
-static struct pollfd s_pfd[1];
+static struct zsock_pollfd s_pfd[1];
 static int s_nfds;
 
 static uint8_t s_user_utf8[CONFIG_DUALKEY_MQTT_USER_MAX];
@@ -59,6 +62,10 @@ static volatile bool s_connected;
 
 static K_THREAD_STACK_DEFINE(s_mqtt_stack, CONFIG_DUALKEY_MQTT_THREAD_STACK_SIZE);
 static struct k_thread s_mqtt_thread;
+/** 0 = thread not running, 1 = thread running. CAS-guarded by start/stop. */
+static atomic_t s_running;
+/** Set by _stop() to ask the worker to exit; cleared by _start() before re-creating thread. */
+static atomic_t s_stop_req;
 
 K_MSGQ_DEFINE(s_pubq, sizeof(struct pub_msg), CONFIG_DUALKEY_MQTT_PUB_QUEUE_DEPTH, 4);
 
@@ -79,14 +86,15 @@ static bool sta_has_ipv4(void)
 	if (sta == NULL) {
 		return false;
 	}
-	return net_if_ipv4_get_global_addr(sta, NET_ADDR_PREFERRED) != NULL;
+	/* Match dualkey_wifi_sta: DHCP can be TENTATIVE until DAD; PREFERRED misses valid IPv4. */
+	return net_if_ipv4_get_global_addr(sta, NET_ADDR_ANY_STATE) != NULL;
 }
 
 static void prepare_fds(struct mqtt_client *client)
 {
 	if (client->transport.type == MQTT_TRANSPORT_NON_SECURE) {
 		s_pfd[0].fd = client->transport.tcp.sock;
-		s_pfd[0].events = POLLIN;
+		s_pfd[0].events = ZSOCK_POLLIN;
 		s_nfds = 1;
 	} else {
 		s_nfds = 0;
@@ -103,7 +111,7 @@ static int wait_poll(int timeout_ms)
 	if (s_nfds <= 0) {
 		return 0;
 	}
-	return poll(s_pfd, s_nfds, timeout_ms);
+	return zsock_poll(s_pfd, s_nfds, timeout_ms);
 }
 
 static void mqtt_evt(struct mqtt_client *const client, const struct mqtt_evt *evt)
@@ -130,29 +138,104 @@ static void mqtt_evt(struct mqtt_client *const client, const struct mqtt_evt *ev
 	}
 }
 
-static int broker_resolve(struct dualkey_mqtt_config *cfg, struct sockaddr_storage *out)
+struct broker_dns_sync {
+	struct k_sem sem;
+	struct sockaddr_storage storage;
+	uint16_t port;
+	bool got;
+	int err;
+	bool terminal;
+};
+
+static void broker_dns_cb(enum dns_resolve_status status, struct dns_addrinfo *info, void *user_data)
 {
-	char portstr[8];
-	struct addrinfo hints = { 0 };
-	struct addrinfo *res = NULL;
-	int gai;
-	struct sockaddr_in *out4 = (struct sockaddr_in *)out;
+	struct broker_dns_sync *s = user_data;
 
-	snprintk(portstr, sizeof(portstr), "%u", (unsigned int)cfg->port);
-	hints.ai_family = AF_INET;
-	hints.ai_socktype = SOCK_STREAM;
-
-	gai = getaddrinfo(cfg->host, portstr, &hints, &res);
-	if (gai != 0 || res == NULL) {
-		LOG_ERR("getaddrinfo(%s): %d", cfg->host, gai);
-		return -ENOENT;
+	if (s->terminal) {
+		return;
 	}
 
-	memset(out, 0, sizeof(*out));
-	out4->sin_family = AF_INET;
-	out4->sin_addr.s_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr.s_addr;
-	out4->sin_port = ((struct sockaddr_in *)res->ai_addr)->sin_port;
-	freeaddrinfo(res);
+	if (status == DNS_EAI_INPROGRESS && info != NULL && !s->got &&
+	    info->ai_family == NET_AF_INET) {
+		struct sockaddr_in *o = (struct sockaddr_in *)&s->storage;
+
+		memset(&s->storage, 0, sizeof(s->storage));
+		*o = *net_sin(&info->ai_addr);
+		o->sin_port = htons(s->port);
+		s->got = true;
+		s->err = 0;
+		return;
+	}
+
+	if (status == DNS_EAI_ALLDONE) {
+		s->terminal = true;
+		if (!s->got) {
+			s->err = -ENOENT;
+		}
+		k_sem_give(&s->sem);
+		return;
+	}
+
+	if (status == DNS_EAI_FAIL || status == DNS_EAI_NODATA || status == DNS_EAI_CANCELED) {
+		s->terminal = true;
+		if (!s->got) {
+			s->err = -ENOENT;
+		}
+		k_sem_give(&s->sem);
+		return;
+	}
+
+	if (status < 0 && status != DNS_EAI_INPROGRESS) {
+		s->terminal = true;
+		if (!s->got) {
+			s->err = -ENOENT;
+		}
+		k_sem_give(&s->sem);
+	}
+}
+
+static int broker_resolve(struct dualkey_mqtt_config *cfg, struct sockaddr_storage *out)
+{
+	struct net_in_addr n4;
+	struct sockaddr_in *out4 = (struct sockaddr_in *)out;
+	struct broker_dns_sync sync;
+	uint16_t dns_id = 0;
+	int ret;
+
+	/* Literal IPv4 -- no DNS. */
+	if (net_addr_pton(NET_AF_INET, cfg->host, &n4) == 0) {
+		memset(out, 0, sizeof(*out));
+		out4->sin_family = AF_INET;
+		net_ipv4_addr_copy_raw(out4->sin_addr.s4_addr, n4.s4_addr);
+		out4->sin_port = htons(cfg->port);
+		return 0;
+	}
+
+	memset(&sync, 0, sizeof(sync));
+	k_sem_init(&sync.sem, 0, 1);
+	sync.port = cfg->port;
+	sync.err = -ENOENT;
+
+	ret = dns_get_addr_info(cfg->host, DNS_QUERY_TYPE_A, &dns_id, broker_dns_cb, &sync,
+				BROKER_DNS_TIMEOUT_MS);
+	if (ret != 0) {
+		LOG_ERR("dns_get_addr_info(%s): %d", cfg->host, ret);
+		return ret;
+	}
+
+	ret = k_sem_take(&sync.sem, K_MSEC(BROKER_DNS_TIMEOUT_MS + 1000));
+	if (ret != 0) {
+		(void)dns_cancel_addr_info(dns_id);
+		LOG_ERR("DNS timeout for %s", cfg->host);
+		return -ETIMEDOUT;
+	}
+
+	if (sync.err != 0) {
+		LOG_ERR("DNS did not resolve %s (%d)", cfg->host, sync.err);
+		return sync.err;
+	}
+
+	memcpy(out, &sync.storage, sizeof(*out));
 	return 0;
 }
 
@@ -189,7 +272,7 @@ static void apply_client_credentials(struct mqtt_client *client, struct dualkey_
 
 	if (cfg->pass[0] != '\0') {
 		if (cfg->user[0] == '\0') {
-			LOG_WRN("MQTT password set without username — omitting auth");
+			LOG_WRN("MQTT password set without username -- omitting auth");
 			client->password = NULL;
 		} else {
 			size_t n = strnlen(cfg->pass, sizeof(cfg->pass));
@@ -229,7 +312,7 @@ static int connect_broker(void)
 	dualkey_mqtt_settings_get(&cfg);
 
 	if (cfg.tls) {
-		LOG_WRN("MQTT TLS enabled in NVS but not implemented; clear tls or use port 1883");
+		LOG_WRN("MQTT TLS enabled in settings but not implemented; clear tls or use port 1883");
 		return -ENOTSUP;
 	}
 
@@ -315,7 +398,7 @@ static void mqtt_thread(void *p1, void *p2, void *p3)
 	ARG_UNUSED(p2);
 	ARG_UNUSED(p3);
 
-	while (true) {
+	while (atomic_get(&s_stop_req) == 0) {
 		if (!sta_has_ipv4() || !dualkey_mqtt_settings_configured()) {
 			if (s_connected) {
 				disconnect_broker();
@@ -336,6 +419,9 @@ static void mqtt_thread(void *p1, void *p2, void *p3)
 			if (connect_broker() != 0) {
 				k_sleep(K_SECONDS(2));
 				continue;
+			}
+			if (atomic_get(&s_stop_req) != 0) {
+				break;
 			}
 		}
 
@@ -359,13 +445,38 @@ static void mqtt_thread(void *p1, void *p2, void *p3)
 			disconnect_broker();
 		}
 	}
+
+	/* Always leave the broker disconnected so _start() begins from a clean slate. */
+	if (s_connected || s_client.transport.tcp.sock >= 0) {
+		disconnect_broker();
+	}
 }
 
-void dualkey_mqtt_init(void)
+void dualkey_mqtt_start(void)
 {
+	if (!atomic_cas(&s_running, 0, 1)) {
+		return; /* already running */
+	}
+	atomic_set(&s_stop_req, 0);
 	k_thread_create(&s_mqtt_thread, s_mqtt_stack, K_THREAD_STACK_SIZEOF(s_mqtt_stack),
 			mqtt_thread, NULL, NULL, NULL, K_PRIO_PREEMPT(8), 0, K_NO_WAIT);
 	k_thread_name_set(&s_mqtt_thread, "dualkey-mqtt");
+}
+
+void dualkey_mqtt_stop(void)
+{
+	if (!atomic_cas(&s_running, 1, 0)) {
+		return; /* not running */
+	}
+	atomic_set(&s_stop_req, 1);
+	/*
+	 * Wake any zsock_poll() blocked on the broker socket. mqtt_abort closes the underlying
+	 * socket; the worker treats that as disconnect, sees s_stop_req, and exits.
+	 */
+	if (s_connected || s_client.transport.tcp.sock >= 0) {
+		(void)mqtt_abort(&s_client);
+	}
+	(void)k_thread_join(&s_mqtt_thread, K_FOREVER);
 }
 
 static bool may_publish(void)

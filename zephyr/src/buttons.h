@@ -5,7 +5,7 @@
  *
  * Architecture: this module is the **only** authority for sampling GPIO and emitting gesture
  * events (press edge, single-key long hold, both long). It does **not** decide
- * provisioning, MQTT, HID, or factory reset — **main.c** maps **button_event_t**
+ * provisioning, MQTT, HID, or factory reset -- **main.c** maps **button_event_t**
  * values to product policy.
  */
 
@@ -24,8 +24,8 @@ extern "C" {
 #define BUTTONS_POLL_MS 50U
 
 /** Short press key 0 or key 1 while provisioning is running: esp_prov_cancel() from main thread.
- *  Long-hold: key 0 alone → WiFi provisioning; key 1 alone → BT re-pair; both → factory reset.
- *  During BT re-pair: short press key 1 → cancel re-pair (same outcome as second long-hold key 1).
+ *  Long-hold: key 0 alone -> WiFi provisioning; key 1 alone -> BT re-pair; both -> factory reset.
+ *  During BT re-pair: short press key 1 -> cancel re-pair (same outcome as second long-hold key 1).
  *  GPIO/fault ISR: esp_prov_cancel_isr() only (no socket calls in ISR). */
 #define BUTTONS_LONG_HOLD_MS 3000U
 
@@ -49,7 +49,7 @@ typedef enum {
 int buttons_init(void);
 
 /**
- * Mark whether Wi-Fi provisioning (esp_prov_run) is active — used by GPIO IRQ cancel
+ * Mark whether Wi-Fi provisioning (esp_prov_run) is active -- used by GPIO IRQ cancel
  * when CONFIG_BUTTONS_IRQ_PROV_CANCEL is enabled. Call from the provisioning worker
  * around esp_prov_run_logged(): true before, false after. No-op when IRQ cancel is off.
  */

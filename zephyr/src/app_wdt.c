@@ -4,7 +4,7 @@
  * Espressif MWDT via Zephyr watchdog driver (board: watchdog0 = &wdt0).
  * Feed from a cooperative thread at K_PRIO_COOP(0) so it runs before lower-priority
  * coop work (e.g. BT host) when the scheduler is still making progress. If every
- * thread is stuck, no feed → hardware reset.
+ * thread is stuck, no feed -> hardware reset.
  */
 
 #include "app_wdt.h"
@@ -14,9 +14,10 @@
 #include <zephyr/devicetree.h>
 #include <zephyr/drivers/watchdog.h>
 #include <zephyr/kernel.h>
+#define LOG_LEVEL CONFIG_DUALKEY_LOG_LEVEL_PLATFORM
 #include <zephyr/logging/log.h>
 
-LOG_MODULE_REGISTER(app_wdt, CONFIG_LOG_DEFAULT_LEVEL);
+LOG_MODULE_REGISTER(app_wdt);
 
 #if IS_ENABLED(CONFIG_APP_HW_WATCHDOG)
 

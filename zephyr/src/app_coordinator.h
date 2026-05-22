@@ -2,8 +2,8 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Application coordinator: single policy owner. Inputs (buttons, time, link
- * state) are interpreted here; outputs are explicit commands to LED, Wi‑Fi
- * join, provisioning, HID, MQTT — subsystems stay slaves without product rules.
+ * state) are interpreted here; outputs are explicit commands to LED, Wi-Fi
+ * join, provisioning, HID, MQTT -- subsystems stay slaves without product rules.
  */
 
 #ifndef APP_COORDINATOR_H
@@ -16,19 +16,25 @@
 
 bool app_provisioning_is_busy(void);
 
+/**
+ * Start provisioning work queue and the app coordinator thread (policy loop:
+ * buttons, boot Wi-Fi, connectivity LED). Does not block.
+ */
 void app_coordinator_init(void);
 
-/** One main-loop iteration: poll buttons, apply policy, refresh LED strip, sleep. */
-void app_coordinator_run_step(void);
-
 /**
- * Wi‑Fi provisioning session lifecycle (runs on prov workqueue thread).
- * Started before esp_prov_run_logged(); finished after it returns with **esp_prov_result**
- * (ESP_PROV_OK, ESP_PROV_ERR_TIMEOUT, ESP_PROV_ERR_CANCELLED, etc.).
+ * Wi-Fi provisioning -- single product contract (controller / UI -> LED -> stack API):
  *
- * The routine is "done" whenever **esp_prov_run_logged** returns; the application
- * then applies product policy (e.g. clear provisioning modal LED for both success
- * and timeout unless you branch on **esp_prov_result**).
+ * 1. **Start** (e.g. long-hold key 0): call **app_coordinator_on_provisioning_started()**
+ *    so the strip shows provisioning (blue blink) and **app_provisioning_is_busy()** is true.
+ * 2. **Run** the blocking API on the provisioning workqueue: **esp_prov_run_logged()** only
+ *    (it wraps **esp_prov_run()**; returns when the session completes, hits wall-clock timeout,
+ *    or is cancelled).
+ * 3. **End**: **app_coordinator_on_provisioning_finished(esp_prov_result)** -- clears the
+ *    provisioning modal for **every** terminal outcome (success, timeout, cancel, error).
+ *
+ * Do not call **esp_prov_run_logged()** without that start/finish pairing; do not turn the
+ * provisioning LED on/off elsewhere for this flow.
  */
 void app_coordinator_on_provisioning_started(void);
 void app_coordinator_on_provisioning_finished(int esp_prov_result);

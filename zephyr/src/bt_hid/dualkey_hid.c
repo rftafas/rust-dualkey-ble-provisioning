@@ -15,14 +15,16 @@
 
 #include <string.h>
 
+#include <zephyr/autoconf.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
 #include <zephyr/bluetooth/gatt.h>
 #include <zephyr/kernel.h>
+#define LOG_LEVEL CONFIG_DUALKEY_LOG_LEVEL_BLE_HID
 #include <zephyr/logging/log.h>
 #include <zephyr/settings/settings.h>
 
-LOG_MODULE_REGISTER(dualkey_hid, CONFIG_LOG_DEFAULT_LEVEL);
+LOG_MODULE_REGISTER(dualkey_hid);
 
 #define HID_KEY_0 0x27U
 #define HID_KEY_1 0x1EU
@@ -44,9 +46,6 @@ static bool hid_connectable_adv_start_if_eligible(void)
 	int err;
 
 	if (!hid_eligible_for_connectable_adv()) {
-#if defined(DUALKEY_APP_LIFECYCLE_LOG)
-		LOG_INF("HID: no bond — connectable advertising off (long-hold key 1 to re-pair)");
-#endif
 		return false;
 	}
 	err = hog_adv_start();
@@ -65,19 +64,16 @@ void dualkey_hid_init(void)
 		return;
 	}
 	if (hid_connectable_adv_start_if_eligible()) {
-#if defined(DUALKEY_APP_LIFECYCLE_LOG)
-		LOG_INF("HID advertising as DualKey");
-#endif
+		LOG_INF("BT HID: advertising as DualKey (bonded host can reconnect)");
+	} else {
+		LOG_INF("BT HID: no saved bond -- advertising off (long-hold key 1 to pair)");
 	}
 }
 
 void dualkey_hid_suspend_for_provisioning(void)
 {
 	hog_set_suspended(true);
-	if (hog_pairing_mode()) {
-		hog_set_pairing_mode(false);
-		dualkey_led_set_bt_pairing(false);
-	}
+	hog_pairing_finalize("provisioning started -- BT yields");
 	hog_stop_adv_and_disconnect();
 }
 
@@ -91,9 +87,7 @@ void dualkey_hid_resume_after_provisioning(void)
 		LOG_WRN("bt_set_name DualKey failed %d", err);
 	}
 	if (hid_connectable_adv_start_if_eligible()) {
-#if defined(DUALKEY_APP_LIFECYCLE_LOG)
-		LOG_INF("HID advertising resumed");
-#endif
+		LOG_INF("BT HID: advertising resumed (bonded host can reconnect)");
 	}
 }
 
@@ -146,7 +140,7 @@ void dualkey_bt_repair_start(void)
 	int err;
 
 	if (app_provisioning_is_busy()) {
-		LOG_WRN("BT re-pair: provisioning active — ignored");
+		LOG_WRN("BT re-pair: provisioning active -- ignored");
 		return;
 	}
 
@@ -167,13 +161,11 @@ void dualkey_bt_repair_start(void)
 	if (err == 0) {
 		hog_set_adv_on(true);
 		hog_arm_pairing_session();
-#if defined(DUALKEY_APP_LIFECYCLE_LOG)
-		LOG_INF("BT re-pair: advertising (bonds cleared)");
-#endif
+		LOG_INF("BT pairing mode: waiting for host (advertising as 'DualKey' for %u s)",
+			(unsigned int)(CONFIG_DUALKEY_BT_PAIR_MODE_TIMEOUT_MS / 1000U));
 	} else {
 		LOG_ERR("BT re-pair: adv start %d", err);
-		hog_set_pairing_mode(false);
-		dualkey_led_set_bt_pairing(false);
+		hog_pairing_finalize("adv start failed");
 	}
 }
 
@@ -189,8 +181,7 @@ void dualkey_bt_repair_cancel(void)
 		return;
 	}
 
-	hog_set_pairing_mode(false);
-	dualkey_led_set_bt_pairing(false);
+	hog_pairing_finalize("cancelled by user");
 	hog_stop_adv_and_disconnect();
 
 	if (hog_is_suspended()) {
@@ -203,8 +194,40 @@ void dualkey_bt_repair_cancel(void)
 	}
 
 	if (hid_connectable_adv_start_if_eligible()) {
-#if defined(DUALKEY_APP_LIFECYCLE_LOG)
-		LOG_INF("BT re-pair: cancelled — advertising (bonded)");
-#endif
+		LOG_INF("BT re-pair: cancelled -- advertising (bonded)");
+	}
+}
+
+void dualkey_hid_periodic_ensure_adv(void)
+{
+	static uint32_t s_ble_next_attempt_ms;
+	uint32_t now = k_uptime_get_32();
+	int err;
+
+	if (hog_is_suspended() || hog_pairing_mode()) {
+		return;
+	}
+	if (!dualkey_hid_is_bonded()) {
+		return;
+	}
+	if (dualkey_hid_is_connected()) {
+		return;
+	}
+	if (hog_adv_is_on()) {
+		return;
+	}
+
+	if ((int32_t)(now - s_ble_next_attempt_ms) < 0) {
+		return;
+	}
+
+	s_ble_next_attempt_ms = now + (uint32_t)CONFIG_DUALKEY_CONNECTIVITY_RETRY_INTERVAL_MS;
+
+	err = hog_adv_start();
+	if (err == 0) {
+		hog_set_adv_on(true);
+		LOG_INF("BT HID: advertising restarted (bonded host can reconnect)");
+	} else {
+		LOG_DBG("HID adv periodic ensure: hog_adv_start rc=%d", err);
 	}
 }

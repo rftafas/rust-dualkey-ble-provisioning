@@ -13,13 +13,22 @@
 
 #include <zephyr/autoconf.h>
 #include <zephyr/kernel.h>
+#define LOG_LEVEL CONFIG_DUALKEY_LOG_LEVEL_MQTT
 #include <zephyr/logging/log.h>
 #include <zephyr/net/net_if.h>
 #include <zephyr/net/net_ip.h>
 #include <zephyr/net/socket.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/sys/util.h>
 
-LOG_MODULE_REGISTER(mqtt_http, CONFIG_LOG_DEFAULT_LEVEL);
+LOG_MODULE_REGISTER(mqtt_http);
+
+static K_THREAD_STACK_DEFINE(s_http_stack, CONFIG_DUALKEY_HTTP_STACK_SIZE);
+static struct k_thread s_http_thread;
+/** 0 = thread not running, 1 = thread running. CAS-guarded by start/stop. */
+static atomic_t s_running;
+/** Set by _stop() to ask the worker to exit; cleared by _start() before re-creating thread. */
+static atomic_t s_stop_req;
 
 static bool sta_has_ipv4(void)
 {
@@ -28,7 +37,8 @@ static bool sta_has_ipv4(void)
 	if (sta == NULL) {
 		return false;
 	}
-	return net_if_ipv4_get_global_addr(sta, NET_ADDR_PREFERRED) != NULL;
+	/* Same as dualkey_mqtt / dualkey_wifi_sta: tentative DHCP is still usable. */
+	return net_if_ipv4_get_global_addr(sta, NET_ADDR_ANY_STATE) != NULL;
 }
 
 static void bind_listen_to_sta(int fd)
@@ -333,9 +343,9 @@ static void http_thread(void *a, void *b, void *c)
 	ARG_UNUSED(b);
 	ARG_UNUSED(c);
 
-	while (true) {
+	while (atomic_get(&s_stop_req) == 0) {
 		if (!sta_has_ipv4()) {
-			k_sleep(K_SECONDS(1));
+			k_sleep(K_MSEC(500));
 			continue;
 		}
 
@@ -378,9 +388,9 @@ static void http_thread(void *a, void *b, void *c)
 
 		LOG_INF("MQTT HTTP listening on STA :%u", (unsigned int)CONFIG_DUALKEY_HTTP_PORT);
 
-		while (sta_has_ipv4()) {
+		while (atomic_get(&s_stop_req) == 0 && sta_has_ipv4()) {
 			struct zsock_pollfd pfd = { .fd = lfd, .events = ZSOCK_POLLIN };
-			int pr = zsock_poll(&pfd, 1, 1000);
+			int pr = zsock_poll(&pfd, 1, 500);
 
 			if (pr < 0) {
 				break;
@@ -409,12 +419,23 @@ static void http_thread(void *a, void *b, void *c)
 	}
 }
 
-void mqtt_http_init(void)
+void mqtt_http_start(void)
 {
-	static K_THREAD_STACK_DEFINE(http_stack, CONFIG_DUALKEY_HTTP_STACK_SIZE);
-	static struct k_thread http_thr;
+	if (!atomic_cas(&s_running, 0, 1)) {
+		return; /* already running */
+	}
+	atomic_set(&s_stop_req, 0);
+	k_thread_create(&s_http_thread, s_http_stack, K_THREAD_STACK_SIZEOF(s_http_stack),
+			http_thread, NULL, NULL, NULL, K_PRIO_PREEMPT(7), 0, K_NO_WAIT);
+	k_thread_name_set(&s_http_thread, "mqtt-http");
+}
 
-	k_thread_create(&http_thr, http_stack, K_THREAD_STACK_SIZEOF(http_stack), http_thread, NULL, NULL,
-			NULL, K_PRIO_PREEMPT(7), 0, K_NO_WAIT);
-	k_thread_name_set(&http_thr, "mqtt-http");
+void mqtt_http_stop(void)
+{
+	if (!atomic_cas(&s_running, 1, 0)) {
+		return; /* not running */
+	}
+	atomic_set(&s_stop_req, 1);
+	/* Worker exits within <=500 ms (poll timeout) and closes its listen socket. */
+	(void)k_thread_join(&s_http_thread, K_FOREVER);
 }

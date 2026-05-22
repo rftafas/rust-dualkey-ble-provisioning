@@ -14,8 +14,26 @@ config ESP_PROV_SESSION_TIMEOUT_SEC
 	  32767 = 32767s). 0 means a zero-second window (cancel triggers on the first
 	  controller poll). Enforced by the provisioning controller: on expiry it
 	  calls esp_prov_cancel() and returns ESP_PROV_ERR_TIMEOUT. SoftAP and BLE
-	  stay up until success, cancellation, or this timeout. BLE link drops do not
-	  end the session: advertising restarts until this deadline.
+	  stay up until success, cancellation, or this timeout. BLE link drops alone
+	  do not end the session (advertising restarts for reconnect), but see
+	  ESP_PROV_BLE_IDLE_AFTER_DISCONNECT_SEC for ending the session when the
+	  central stays away after a link.
+
+config ESP_PROV_BLE_IDLE_AFTER_DISCONNECT_SEC
+	int "BLE: end session if committed central stays disconnected (seconds, 0=off)"
+	default 5
+	range 0 3600
+	help
+	  When a BLE-committed provisioning peer (one that sent at least one protocomm
+	  WRITE) disconnects without reconnecting within this many seconds, call
+	  esp_prov_cancel() so the session ends cleanly (LED off, coordinator notified --
+	  same teardown as user cancel). Five seconds covers one BLE supervision-timeout
+	  retry from the phone after a transient RF glitch while being short enough that
+	  an intentional disconnect (user closed the Espressif app) ends the session
+	  promptly. 0 = no auto-cancel; the session ends only on user cancel or the
+	  wall-clock ESP_PROV_SESSION_TIMEOUT_SEC. Uncommitted disconnects (bare BLE
+	  scan/connect without a protocomm WRITE) are never affected by this setting --
+	  they always re-advertise so the phone can reconnect.
 
 config ESP_PROV_USER_CANCEL_COOLDOWN_MS
 	int "Delay after session ready before button/IRQ cancel is honored (ms)"
@@ -53,19 +71,33 @@ config ESP_PROV_ROUTINE_STACK_SIZE
 
 config ESP_PROV_HTTP_WORKER_STACK_SIZE
 	int "HTTP provisioning worker thread stack size"
-	default 12288
+	default 16384
 	range 4096 32768
 	help
 	  Stack size (bytes) for the thread that accepts HTTP on the SoftAP
 	  interface (mbedTLS and sockets use this stack).
 
+	  The per-request HTTP scratch (hdr ~601 B + body 4096 B + resp ~4696 B
+	  + work[4096] in prov-config / prov-scan; ~13.5 KiB worst case) lives
+	  on this stack — see http_handle_client() in esp_prov_run.c.
+
+	  An earlier attempt to push the scratch onto the kernel heap (struct
+	  prov_http_scratch via k_malloc) was reverted: the heap demand competed
+	  with esp_wifi wifi_malloc() on CONFIG_HEAP_MEM_POOL_SIZE and starved
+	  the Wi-Fi adapter the moment a phone joined SoftAP. See journal entry
+	  "SoftAP regression: prov scratch on heap starved Wi-Fi adapter
+	  (2026-04-29)" before lowering this default.
+
 config ESP_PROV_DNS_STACK_SIZE
 	int "DNS server thread stack size (:53, SoftAP captive DNS)"
-	default 16384
+	default 6144
 	range 4096 32768
 	help
-	  LOG_MODE_IMMEDIATE runs vfprintf on this thread; phones can spam DNS
-	  queries. Keep generous margin vs overflows that show as EXCCAUSE 28.
+	  Lightweight UDP responder (parse query + send static answer pointing
+	  at SoftAP IP). LOG_MODE_IMMEDIATE runs vfprintf on this thread, so
+	  the budget is dominated by logging frames. 6144 covers worst-case;
+	  raise only if overflows that show as EXCCAUSE 28 in __l_vfprintf
+	  appear under dense DNS storms.
 
 choice ESP_PROV_DIAG_LEVEL
 	prompt "Provisioning diagnostics"
@@ -77,7 +109,7 @@ choice ESP_PROV_DIAG_LEVEL
 	  derived automatically (see esp_prov_internal.h).
 
 config ESP_PROV_DIAG_OFF
-	bool "Off — no trace taps; user milestone lines disabled (session outcomes: enable User or higher)"
+	bool "Off — no PDU/trace extras (core session INF lines still compile; use per-subsystem log levels)"
 
 config ESP_PROV_DIAG_USER
 	bool "Debug — user-facing milestones (session start/done/cancel, controller state)"
@@ -250,6 +282,16 @@ config DUALKEY_BT_PAIR_SMP_STALL_MS
 	  complete within this window; advertising resumes until the mode timeout above
 	  (product_spec: ~30 s per attempt).
 
+config DUALKEY_BT_PAIR_LED_MIN_MS
+	int "Minimum BT re-pair blue blink before hiding success (ms)"
+	default 2000
+	range 0 60000
+	help
+	  After L2 encryption completes, pairing mode used to end immediately — SMP can finish
+	  in under one LED blink half-period, so the strip looked like it barely blinked. Keep
+	  the pairing modal (same blue blink) for at least this long after bond success, then
+	  turn it off. 0 restores the old behavior (hide as soon as L2 is reached).
+
 config DUALKEY_BT_ADV_NAME_IN_AD
 	bool "Put complete local name in advertising data (not only scan response)"
 	depends on BT
@@ -281,6 +323,29 @@ config DUALKEY_WIFI_BOOT_IPV4_TIMEOUT_MS
 	  for a preferred global IPv4 on the STA interface. On timeout it commands the
 	  Wi‑Fi LED to degraded (yellow) until link is good or policy clears it.
 
+config DUALKEY_CONNECTIVITY_RETRY_INTERVAL_MS
+	int "Periodic retry interval for STA join + BLE adv recovery (ms)"
+	default 3000
+	range 500 60000
+	help
+	  Independent periodic retry interval used by the app coordinator for two
+	  separate cases:
+	   - Wi‑Fi STA: while wifi_credentials has a profile but the STA has no
+	     usable IPv4, re-issue NET_REQUEST_WIFI_CONNECT_STORED at this cadence
+	     (after the initial CONFIG_DUALKEY_WIFI_BOOT_DELAY_MS settle).
+	   - BLE HID: while bonded but not connected and connectable advertising
+	     is off, restart HID advertising at this cadence.
+	  Each subsystem owns its own next-attempt deadline; the two paths do not
+	  cross-gate (Wi‑Fi retries do not depend on BLE state and vice versa).
+
+config DUALKEY_APP_THREAD_STACK_SIZE
+	int "Application coordinator thread stack size"
+	default 4096
+	range 2048 16384
+	help
+	  Stack for the app coordinator k_thread (button polling, boot Wi‑Fi policy,
+	  connectivity LED). Previously this loop ran on the main thread stack.
+
 endmenu
 
 menu "Application diagnostics (DualKey)"
@@ -289,21 +354,22 @@ choice DUALKEY_APP_LOG_LEVEL
 	prompt "Application diagnostics"
 	default DUALKEY_APP_LOG_OFF
 	help
-	  Debug: key presses and high-level lifecycle (main loop, pairing, factory reset).
+	  Optional diagnostic *content* (key presses, lifecycle). Does not set Zephyr compile
+	  levels — those are CONFIG_DUALKEY_LOG_LEVEL_* per subsystem and CONFIG_LOG_MAX_LEVEL.
 	  Legacy symbol DUALKEY_LOG_KEY_PRESS is set when Debug is selected.
 
 config DUALKEY_APP_LOG_OFF
 	bool "Off — no app debug lines (errors/warnings from subsystems unchanged)"
 
 config DUALKEY_APP_LOG_DEBUG
-	bool "Debug — key presses + lifecycle (pairing, factory reset, main loop)"
+	bool "Debug — key presses + lifecycle (coordinator task, pairing, factory reset)"
 endchoice
 
 config DUALKEY_LOG_KEY_PRESS
 	bool
 	default y if DUALKEY_APP_LOG_DEBUG
 	help
-	  Derived: short-press LOG_INF when Debug is selected.
+	  Derived: short-press LOG_DBG when Debug is selected (needs APP_CONTROLLER log level DBG).
 
 config DUALKEY_LED_COMMAND_TRACE
 	bool "Log each dualkey_led_* command (led_app)"
@@ -311,13 +377,22 @@ config DUALKEY_LED_COMMAND_TRACE
 	default y if DUALKEY_APP_LOG_DEBUG
 	default n
 	help
-	  Emits one LOG_INF per entry into the LED controller API (provisioning modal,
+	  Emits one LOG_DBG per entry into the LED controller API (provisioning modal,
 	  BT pairing modal, Wi‑Fi degraded flag, per-key logical on/off). Use when
 	  debugging stuck blue blink vs connectivity hues; can be chatty if keys toggle.
 
 	  When **Application diagnostics** is **Debug**, this defaults to **y** so LED
 	  commands appear alongside key-press logs without a second Kconfig step.
 	  Turn off here if you want Debug without LED trace.
+
+config DUALKEY_LOG_LED_CONNECTIVITY_EACH_FRAME
+	bool "Log every connectivity_pixels at INFO (Wi-Fi vs LED correlation)"
+	depends on LOG
+	default n
+	help
+	  Logs **dualkey_led_set_connectivity_pixels** on every coordinator tick (~50 ms)
+	  at LOG_INF with full Wi‑Fi/BT RGB. Enable to align timestamps with
+	  **Configuring Wi-Fi:** lines; very noisy — disable after debugging.
 
 endmenu
 
@@ -372,6 +447,59 @@ config DUALKEY_HTTP_WORK_BUF
 	int "HTTP per-request work buffer size"
 	default 512
 	range 256 2048
+
+endmenu
+
+menu "DualKey — subsystems and logging"
+
+comment "Audience model: ERR=consumer failures; WRN=field (degraded/cancel/start flows);"
+comment "INF=integrator timeline; DBG=maintainer. Protocol hex = DBG + ESP_PROV_DIAG_PACKETS."
+comment "Subsystems (see references/provisioning.md): provisioning, pairing, MQTT+HTTP,"
+comment "BLE HID, app controller, platform. Each has log compile level 0=off … 4=debug."
+comment "DUALKEY_APP_LOG_LEVEL selects optional app messages, not these numeric levels."
+
+config DUALKEY_LOG_LEVEL_PROVISIONING
+	int "Log compile level: provisioning (src/esp_prov)"
+	default 3
+	range 0 4
+	help
+	  Zephyr per-module compile level for protocomm / SoftAP / BLE prov GATT / sec1.
+	  0=off 1=err 2=wrn 3=info 4=debug. Integrators often use 3; use 4 while developing the stack.
+
+config DUALKEY_LOG_LEVEL_PAIRING
+	int "Log compile level: pairing (BT SMP / re-pair — hog_conn)"
+	default 3
+	range 0 4
+	help
+	  0=off 1=err 2=wrn 3=info 4=debug. Pairing policy and SMP-related connection logs.
+
+config DUALKEY_LOG_LEVEL_MQTT
+	int "Log compile level: MQTT + STA HTTP config (mqtt_*.c)"
+	default 3
+	range 0 4
+	help
+	  0=off 1=err 2=wrn 3=info 4=debug.
+
+config DUALKEY_LOG_LEVEL_BLE_HID
+	int "Log compile level: BLE HID (hog_gatt, hog_adv, dualkey_hid)"
+	default 3
+	range 0 4
+	help
+	  0=off 1=err 2=wrn 3=info 4=debug. HID transport and advertising, not provisioning GATT.
+
+config DUALKEY_LOG_LEVEL_APP_CONTROLLER
+	int "Log compile level: app controller (main, coordinator, dualkey_wifi_sta)"
+	default 4
+	range 0 4
+	help
+	  0=off 1=err 2=wrn 3=info 4=debug. Product policy loop and STA glue; default 4 for bring-up.
+
+config DUALKEY_LOG_LEVEL_PLATFORM
+	int "Log compile level: platform (buttons, led_app, app_wdt)"
+	default 3
+	range 0 4
+	help
+	  0=off 1=err 2=wrn 3=info 4=debug. GPIO, LED strip, MWDT feed thread.
 
 endmenu
 

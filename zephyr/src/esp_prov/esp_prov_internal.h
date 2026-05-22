@@ -1,4 +1,4 @@
-﻿/*
+/*
  * SPDX-License-Identifier: Apache-2.0
  *
  * Zephyr-only implementation internals (SoftAP + BLE + sec1). Not a public API;
@@ -17,11 +17,11 @@
 #include <zephyr/kernel.h>
 #include <zephyr/sys/util.h>
 
-/* Kconfig: ESP_PROV_DIAG_LEVEL — user-visible session/controller milestones. */
-#if IS_ENABLED(CONFIG_ESP_PROV_DIAG_USER) || IS_ENABLED(CONFIG_ESP_PROV_DIAG_EXTENDED) ||         \
-	IS_ENABLED(CONFIG_ESP_PROV_DIAG_PACKETS)
+/*
+ * Core provisioning/session INF lines (started / done / cancel / timeout) always compile;
+ * they no longer depend on ESP_PROV_DIAG_LEVEL. Diagnostics choice still gates trace/PDU extras.
+ */
 #define ESP_PROV_USER_MILESTONES 1
-#endif
 
 #if IS_ENABLED(CONFIG_ESP_PROV_APP_TRACE) || IS_ENABLED(CONFIG_ESP_PROV_PKT_LOG) ||                \
 	IS_ENABLED(CONFIG_ESP_PROV_CONSOLE_PROBE)
@@ -50,6 +50,17 @@ typedef struct esp_prov_sec1 esp_prov_sec1_t;
 esp_prov_sec1_t *esp_prov_sec1_http(void);
 esp_prov_sec1_t *esp_prov_sec1_ble(void);
 
+/**
+ * Seed the sec1 CTR-DRBG up front, in a calm RF window, so the first protocomm
+ * transport_open() does not race the BLE central connect against SoftAP traffic
+ * (mbedtls_entropy_func -52 / MBEDTLS_ERR_ENTROPY_SOURCE_FAILED). Idempotent:
+ * subsequent calls return immediately when the DRBG is already seeded. Returns
+ * 0 on success or -EIO if entropy is still starved after the internal retry
+ * budget -- caller may continue and let transport_open() retry under the BT RX
+ * thread (existing fallback path).
+ */
+int esp_prov_sec1_rng_prewarm(void);
+
 void esp_prov_sec1_reset(esp_prov_sec1_t *ctx);
 
 int esp_prov_sec1_transport_open(esp_prov_sec1_t *ctx, uint32_t session_id);
@@ -70,8 +81,8 @@ void esp_prov_shared_setup(struct esp_wifi_credentials *out_dest);
 void esp_prov_shared_reset(void);
 
 /**
- * After SoftAP is enabled (first esp_wifi_start from this app), run one Wi‑Fi scan and fill
- * the scan cache — same role as Rust `wifi_ap::scan_wifi_for_prov` before HTTP/BLE, so BLE
+ * After SoftAP is enabled (first esp_wifi_start from this app), run one Wi-Fi scan and fill
+ * the scan cache -- same role as Rust `wifi_ap::scan_wifi_for_prov` before HTTP/BLE, so BLE
  * `CmdScanStatus` / `CmdScanResult` read cached APs without scanning during the GATT session.
  */
 void esp_prov_shared_prescan_after_ap(void);
@@ -84,7 +95,7 @@ bool esp_prov_shared_wait_done(k_timeout_t timeout);
 
 bool esp_prov_shared_is_finished(void);
 
-/** After successful GetStatus(connected) plaintext build — call after encrypted response is on the wire. */
+/** After successful GetStatus(connected) plaintext build -- call after encrypted response is on the wire. */
 void esp_prov_shared_signal_finished(void);
 
 /**

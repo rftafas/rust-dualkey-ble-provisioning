@@ -1,14 +1,87 @@
 # ESP BLE provisioning (Zephyr) — DualKey
 
-Zephyr RTOS application for the **M5 Stack Chain DualKey** (ESP32-S3): WiFi provisioning via the Espressif **ESP BLE Provisioning** stack, MQTT, BLE HID, and WS2812 status — as described in [`references/product_spec.md`](references/product_spec.md).
+Zephyr RTOS application for the **M5 Stack Chain DualKey** (ESP32-S3): Wi‑Fi provisioning via the Espressif **ESP BLE Provisioning** stack, MQTT, BLE HID, and WS2812 status. Authoritative product behavior and pinout: [`references/product_spec.md`](references/product_spec.md).
 
-**Base board:** [`app.overlay`](app.overlay) layers on **ESP32-S3-DevKitC** (`esp32s3_devkitc/esp32s3/procpu`). It maps DualKey-style GPIOs (keys, WS2812, power) onto that dev kit. **Two keys** (M5 DualKey): both used for gestures unless you set **`CONFIG_BUTTONS_IGNORE_KEY2`** for a bare board without GPIO17 wired.
+---
 
-**Provisioning logging (sniff / hex):** **off** in default **`prj.conf`** (`CONFIG_ESP_PROV_*` protocol taps set to **`n`**). For bring-up, set those options to **`y`** in **`prj.conf`** or merge **`trace-app.conf`** (`west build -- -DEXTRA_CONF_FILE=trace-app.conf`). SoftAP DNS/TCP **MSG_PEEK** taps need **`CONFIG_ESP_PROV_DEVELOPER_TRANSPORT=y`** and **`CONFIG_ESP_PROV_SOFTAP_NET_HEX=y`**.
+## Local Kconfig (`Kconfig`)
 
-**WS2812:** During Wi‑Fi provisioning or BT re-pair, **both** pixels blink the same blue; per-key brightness applies in normal status mode and short-press toggles.
+Application options live in the repo root **`Kconfig`** (included by the build). They appear in **`menuconfig`** / **`guiconfig`** under grouped menus. **`prj.conf`** sets symbols with `CONFIG_*=y` / `CONFIG_*=n` / `CONFIG_*=<value>`.
 
-**Current state:** DualKey **button gestures** in [`src/buttons.c`](src/buttons.c) and **WiFi provisioning**: key **0** long hold runs [`esp_prov_run()`](src/esp_prov/esp_prov.h). Full protocomm lives under [`src/esp_prov/`](src/esp_prov/). Product behavior: [`references/product_spec.md`](references/product_spec.md).
+| Menu | What it controls |
+|------|------------------|
+| **Wi‑Fi provisioning (Espressif protocomm)** | Session timeout (**`ESP_PROV_SESSION_TIMEOUT_SEC`**), optional BLE idle-after-disconnect (**`ESP_PROV_BLE_IDLE_AFTER_DISCONNECT_SEC`**), cancel cooldown (**`ESP_PROV_USER_CANCEL_COOLDOWN_MS`**), HTTP **Connection: close** after `/proto-ver` (**`ESP_PROV_HTTP_CLOSE_AFTER_PROTO_VER`**), worker stack sizes, and **Provisioning diagnostics** (**`ESP_PROV_DIAG_LEVEL`**: Off / Debug milestones / Extended PDU summaries / Packet sniffing with hex — **do not enable packet level on production builds that may log credentials**). Derived symbols (**`ESP_PROV_DEVELOPER_TRANSPORT`**, **`ESP_PROV_SOFTAP_NET_HEX`**, etc.) follow the chosen diagnostics level. |
+| **SoftAP IPv4 (provisioning)** | SoftAP address, netmask, and DHCP pool base — keep consistent with **`prj.conf`** DHCP/captive-portal options. |
+| **Physical buttons** | Second key ignored on bare dev kits (**`BUTTONS_IGNORE_KEY2`**), GPIO IRQ cancel during provisioning (**`BUTTONS_IRQ_PROV_CANCEL`**), debounce (**`BUTTONS_DEBOUNCE_MS`**), optional IRQ debug. |
+| **Hardware watchdog (SoC MWDT)** | **`APP_HW_WATCHDOG`** and feed interval / timeout (**`APP_HW_WATCHDOG_*`**). |
+| **DualKey LED / BLE HID** | BT re-pair timeouts and LED behavior (**`DUALKEY_BT_*`**), advertising name in AD (**`DUALKEY_BT_ADV_NAME_IN_AD`**), blue blink period (**`DUALKEY_LED_BLINK_MS`**), boot Wi‑Fi delay and DHCP wait (**`DUALKEY_WIFI_*`**), coordinator thread stack (**`DUALKEY_APP_THREAD_STACK_SIZE`**). |
+| **Application diagnostics (DualKey)** | **`DUALKEY_APP_LOG_LEVEL`** (optional key-press / lifecycle content), LED command trace, noisy connectivity frame log. |
+| **MQTT and HTTP (STA config)** | Broker string lengths, MQTT buffers/stack/queue, HTTP config server port and stack. |
+| **DualKey — subsystems and logging** | Per-subsystem Zephyr log compile levels (**`DUALKEY_LOG_LEVEL_*`**: provisioning, pairing, MQTT+HTTP, BLE HID, app controller, platform). See comments in **`Kconfig`** for the ERR/WRN/INF/DBG audience model. |
+
+Zephyr’s own options remain in **`prj.conf`** (networking, BLE, Wi‑Fi, heap, etc.). For deep protocol taps, the README previously noted: merge **`trace-app.conf`** (`west build -- -DEXTRA_CONF_FILE=trace-app.conf`) or enable diagnostics in **`prj.conf`**; SoftAP DNS/TCP **MSG_PEEK** taps require **Packet sniffing** / developer transport as described in **`Kconfig`** help.
+
+---
+
+## Operation
+
+| Mode | How to enter | Behavior |
+|------|----------------|----------|
+| **Normal** | Default after boot | Two keys toggle logical LED state; **WS2812** shows **per-pixel** connectivity (pixel 0 ≈ Wi‑Fi STA, pixel 1 ≈ BLE HID). With Wi‑Fi up, the device publishes MQTT (**press** + retained **ON/OFF** — see product spec). With BLE HID connected (and not provisioning/pairing), **key 1** sends **`0`**, **key 2** sends **`1`**. Wi‑Fi and Bluetooth can be active together. |
+| **Wi‑Fi provisioning** | **Button 1 alone** — long hold (~3 s, threshold from firmware) | **SoftAP** SSID **`PROV_DualKey`** and **BLE** provisioning run together; use the **ESP BLE Provisioning** app (**SoftAP** or **BLE** transport), PoP **`abcd1234`**. LEDs blink **blue** on both pixels. **Whichever transport finishes first wins.** Session ends with **reboot** on success, **5 min** timeout, or cancel (e.g. button 1 short press per product spec). |
+| **Bluetooth re-pair** | **Button 2 alone** — long hold (~3 s) | Clears BLE bond, new random address, HID advertises **`DualKey`**. Blue blink until bonded; **no full reboot** on success. Stalled SMP can disconnect after ~**30 s** (tunable via **`DUALKEY_BT_PAIR_SMP_STALL_MS`**). |
+| **Factory reset** | **Both buttons** — long hold (~3 s) | Clears Wi‑Fi credentials, MQTT settings, BLE bond; **reboots**. |
+
+Provisioning logging (protocol hex, SoftAP wire taps) is **off** in default **`prj.conf`**. Enable only for bring-up.
+
+Further detail: [`references/product_spec.md`](references/product_spec.md) (gestures, MQTT topics, LED color mapping, QR JSON for the app).
+
+---
+
+## Hardware
+
+| Item | Detail |
+|------|--------|
+| **Product** | **M5 Stack Chain DualKey** (e.g. SKU C147): **ESP32-S3FN8**, two mechanical keys, two **WS2812** RGB pixels (one logical LED per key). |
+| **Pinout (product)** | **KEY_1** GPIO **0**, **KEY_2** GPIO **17**, **WS2812 data** GPIO **21**, **WS2812_PWR** GPIO **40** (LED power). Sources: [M5 Chain DualKey docs](https://docs.m5stack.com/en/chain/Chain_DualKey), [M5DualKey-UserDemo](https://github.com/m5stack/M5DualKey-UserDemo). |
+| **This repository’s build target** | **`esp32s3_devkitc/esp32s3/procpu`** with **[`app.overlay`](app.overlay)**: maps DualKey-style GPIOs onto **ESP32-S3-DevKitC**. Console is **USB Serial/JTAG** (CDC on the USB port), not UART0 on GPIO43/44. **`CONFIG_BUTTONS_IGNORE_KEY2=y`** if GPIO17 is unwired on a bare dev kit; on real DualKey hardware leave the second key enabled. |
+
+WS2812 is driven via **SPI** (`worldsemi,ws2812-spi` in the overlay). During Wi‑Fi provisioning or BT re-pair, **both** pixels blink the same blue; in normal status mode, per-key brightness reflects toggle state on top of connectivity hue.
+
+---
+
+## Links
+
+### Documentation (this repo)
+
+| Document | Description |
+|----------|-------------|
+| [`references/product_spec.md`](references/product_spec.md) | Full product behavior, buttons/LEDs, MQTT, hardware |
+| [`references/provisioning.md`](references/provisioning.md) | Protocomm / SoftAP / BLE implementation notes |
+| [`references/env_setup.md`](references/env_setup.md) | Environment setup (Windows-oriented) |
+| [`references/journal.md`](references/journal.md) | Bring-up journal and fixes |
+
+### Zephyr & Espressif
+
+| Resource | URL |
+|----------|-----|
+| Zephyr Getting Started | [docs.zephyrproject.org — Getting Started](https://docs.zephyrproject.org/latest/develop/getting_started/index.html) |
+| Zephyr application development (overlays, `DTC_OVERLAY_FILE`) | [Application development](https://docs.zephyrproject.org/latest/develop/application/index.html#application) |
+| ESP-IDF Wi‑Fi provisioning (protocol context) | [Espressif Wi‑Fi provisioning](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-reference/provisioning/wifi_provisioning.html) |
+| ESP BLE Provisioning — Android | [Google Play](https://play.google.com/store/apps/details?id=com.espressif.provble) |
+| ESP BLE Provisioning — iOS | [App Store](https://apps.apple.com/us/app/esp-ble-provisioning/id1473590141) |
+| esp-idf-provisioning-android | [GitHub](https://github.com/espressif/esp-idf-provisioning-android) |
+
+### M5 Stack & Home Assistant (product integration)
+
+| Resource | URL |
+|----------|-----|
+| M5 Chain DualKey | [docs.m5stack.com — Chain DualKey](https://docs.m5stack.com/en/chain/Chain_DualKey) |
+| M5DualKey-UserDemo (pinout reference) | [GitHub — M5DualKey-UserDemo](https://github.com/m5stack/M5DualKey-UserDemo) |
+| Home Assistant MQTT Binary Sensor | [MQTT Binary Sensor](https://www.home-assistant.io/integrations/binary_sensor.mqtt/) |
+| Home Assistant MQTT trigger | [Automation MQTT trigger](https://www.home-assistant.io/docs/automation/trigger/#mqtt-trigger) |
+
+---
 
 ## Requirements
 
@@ -50,22 +123,22 @@ west flash
 
 Use `west build --pristine` (or `-p always`) after large config or devicetree changes.
 
+Optional trace config merge:
+
+```powershell
+west build -- -DEXTRA_CONF_FILE=trace-app.conf
+```
+
 ## Repository layout
 
 | Path | Purpose |
 |------|---------|
-| [`src/main.c`](src/main.c) | Application entry (placeholder). |
-| [`prj.conf`](prj.conf) | Zephyr Kconfig (GPIO, Wi‑Fi APSTA, BLE, provisioning, MQTT, …). |
+| [`src/main.c`](src/main.c) | Application entry. |
+| [`prj.conf`](prj.conf) | Zephyr + app Kconfig fragments. |
+| [`Kconfig`](Kconfig) | App-local menus and options (see [Local Kconfig](#local-kconfig-kconfig)). |
 | [`app.overlay`](app.overlay) | Devicetree: DualKey keys, WS2812 power, SPI WS2812 strip. |
-| [`references/`](references/) | Product spec, provisioning, [journal.md](references/journal.md) (lab notebook), [env_setup.md](references/env_setup.md). |
+| [`references/`](references/) | Product spec, provisioning notes, journal, env setup. |
 | `../zephyr/west.yml` | Upstream West manifest (module pins); OS version = **`zephyr/`** Git checkout + **`west update`**. |
-
-## Further reading
-
-- [`references/env_setup.md`](references/env_setup.md) — detailed setup (Windows-oriented).
-- [`references/journal.md`](references/journal.md) — lab notebook: issues we hit and how we fixed them.
-- [`references/provisioning.md`](references/provisioning.md) — provisioning protocol notes.
-- [`references/product_spec.md`](references/product_spec.md) — full product behavior and hardware.
 
 ## Zephyr upstream clone (optional)
 

@@ -211,7 +211,7 @@ int esp_prov_pb_parse_session_request(const uint8_t *data, size_t len, uint32_t 
 	 * proto3 omits fields whose value equals the type default (0).
 	 * Session_Command0 = 0, so the phone never encodes field 1 when sending
 	 * the first handshake step. Infer msg type from which oneof field arrived:
-	 * sc0=20 → 0, sr0=21 → 1, sc1=22 → 2, sr1=23 → 3.
+	 * sc0=20 -> 0, sr0=21 -> 1, sc1=22 -> 2, sr1=23 -> 3.
 	 */
 	if (msg == 0xffffffffU) {
 		if (found_field < 20U || found_field > 23U) {
@@ -476,7 +476,7 @@ int esp_prov_pb_build_wifi_resp_apply_config(uint8_t *buf, size_t cap, size_t *o
 
 int esp_prov_pb_build_wifi_resp_get_status_connecting(uint8_t *buf, size_t cap, size_t *out_len)
 {
-	/* RespGetStatus: status=0, sta_state=Disconnected(2) — matches rust-mqtt-dualkey protocomm (not Connecting). */
+	/* RespGetStatus: status=0, sta_state=Disconnected(2) -- matches rust-mqtt-dualkey protocomm (not Connecting). */
 	uint8_t inner[16];
 	size_t n = 0U;
 
@@ -551,7 +551,7 @@ int esp_prov_pb_build_scan_resp_status(uint8_t *buf, size_t cap, size_t *out_len
 	size_t n = 0U;
 
 	/*
-	 * RespScanStatus inner fields — matches Rust protocomm reference:
+	 * RespScanStatus inner fields -- matches Rust protocomm reference:
 	 *   field 1 (varint): scan_finished (bool)
 	 *   field 2 (varint): result_count  (uint32)
 	 *
@@ -657,7 +657,7 @@ int esp_prov_pb_build_scan_resp_result(uint8_t *buf, size_t cap, size_t *out_len
 		entry[ep++] = (2U << 3) | 0U;
 		ep += pb_put_varint(entry + ep, ap->channel);
 
-		/* rssi: field 3, int32 — proto3 uses sign-extended varint */
+		/* rssi: field 3, int32 -- proto3 uses sign-extended varint */
 		entry[ep++] = (3U << 3) | 0U;
 		ep += pb_put_varint(entry + ep, (uint64_t)(int64_t)ap->rssi);
 
@@ -668,7 +668,7 @@ int esp_prov_pb_build_scan_resp_result(uint8_t *buf, size_t cap, size_t *out_len
 		}
 		ep += m;
 
-		/* auth: field 5, varint — omit if Open (0) to save bytes */
+		/* auth: field 5, varint -- omit if Open (0) to save bytes */
 		if (ap->auth != 0U) {
 			entry[ep++] = (5U << 3) | 0U;
 			ep += pb_put_varint(entry + ep, ap->auth);

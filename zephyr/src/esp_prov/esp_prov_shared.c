@@ -8,80 +8,16 @@
 #include <inttypes.h>
 #include <string.h>
 
+#include <zephyr/autoconf.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/net/net_if.h>
 #include <zephyr/net/wifi.h>
 #include <zephyr/net/wifi_mgmt.h>
 #include <zephyr/sys/atomic.h>
-#include <zephyr/sys/printk.h>
 #include <zephyr/sys/util.h>
 
-LOG_MODULE_REGISTER(esp_prov_shared, CONFIG_LOG_DEFAULT_LEVEL);
-
-#if IS_ENABLED(CONFIG_ESP_PROV_APP_TRACE) || IS_ENABLED(CONFIG_ESP_PROV_PKT_LOG) ||                \
-	IS_ENABLED(CONFIG_ESP_PROV_CONSOLE_PROBE)
-
-static uint32_t prov_next_pkt_id(void)
-{
-	static atomic_t seq;
-
-	return (uint32_t)atomic_inc(&seq) + 1U;
-}
-
-void esp_prov_trace_note(const char *msg)
-{
-	LOG_WRN("%s", msg);
-#if IS_ENABLED(CONFIG_ESP_PROV_CONSOLE_PROBE)
-	printk("\r\n[prov-c] NOTE %s\r\n", msg);
-#endif
-}
-
-void esp_prov_trace_app(const char *where, const char *dir, const void *data, size_t len)
-{
-	uint32_t id = prov_next_pkt_id();
-
-	LOG_INF("prov pkt #%u %s %s len=%zu", id, where, dir, len);
-
-#if IS_ENABLED(CONFIG_ESP_PROV_CONSOLE_PROBE)
-	printk("\r\n[prov-c #%" PRIu32 "] %s %s len=%zu\r\n", id, where, dir, len);
-	if (data != NULL && len > 0U) {
-		const uint8_t *b = data;
-		size_t n = MIN(len, 64U);
-
-		for (size_t i = 0U; i < n; i++) {
-			printk("%s%02x", (i > 0U) ? " " : "", b[i]);
-		}
-		if (len > 64U) {
-			printk(" ...");
-		}
-		printk("\r\n");
-	}
-#endif
-
-#if IS_ENABLED(CONFIG_ESP_PROV_APP_TRACE)
-	{
-		const uint8_t *b = data;
-		size_t maxd = (size_t)CONFIG_ESP_PROV_APP_TRACE_MAX_BYTES;
-
-		if (data == NULL || len == 0U) {
-			return;
-		}
-		if (len > maxd) {
-			LOG_INF("(hex truncating to %zu bytes)", maxd);
-			len = maxd;
-		}
-		for (size_t off = 0U; off < len; off += 24U) {
-			char hx[24U * 2U + 1U];
-			size_t chunk = MIN(len - off, 24U);
-
-			(void)bin2hex(b + off, chunk, hx, sizeof(hx));
-			LOG_INF("  %04zu %s", off, hx);
-		}
-	}
-#endif
-}
-#endif
+LOG_MODULE_DECLARE(prov_softap, CONFIG_DUALKEY_LOG_LEVEL_PROVISIONING);
 
 static struct k_mutex cred_mu;
 static struct k_mutex finish_mu;
@@ -241,7 +177,7 @@ int esp_prov_shared_dispatch_config(esp_prov_sec1_t *sec1, uint8_t *work, size_t
 			if (e == 0) {
 				*finished_out = true;
 				/* Do not call signal_finished() here: SoftAP HTTP must send the encrypted
-				 * body first — prov_http_dns_abort() treats is_finished as abort and
+				 * body first -- prov_http_dns_abort() treats is_finished as abort and
 				 * send_all() would drop the response (app sees failure; device still OK).
 				 * Transports call esp_prov_shared_signal_finished() after TX. */
 			}
@@ -277,7 +213,7 @@ static atomic_t s_scan_retry_after_empty;
  * Dedicated workqueue for WiFi scan with a large stack.
  *
  * net_mgmt(NET_REQUEST_WIFI_SCAN) calls deep into the ESP32 WiFi driver
- * (esp_wifi_scan_start → HAL shims → event queue ops).  The system
+ * (esp_wifi_scan_start -> HAL shims -> event queue ops).  The system
  * workqueue default stack (1024 bytes) is too small and overflows silently,
  * corrupting the kernel's thread control block.  The corruption surfaces
  * later in z_swap (EXCCAUSE 28, VADDR=0x74) when the work item returns and
@@ -359,7 +295,7 @@ static void scan_timeout_fn(struct k_work *work)
 {
 	ARG_UNUSED(work);
 	if (atomic_get(&scan_finished) == 0) {
-		LOG_WRN("WiFi scan timeout — using %d AP(s) found so far",
+		LOG_WRN("WiFi scan timeout -- using %d AP(s) found so far",
 			(int)atomic_get(&scan_ap_count));
 		atomic_set(&scan_finished, 1);
 	}
@@ -388,7 +324,7 @@ static void scan_work_fn(struct k_work *work)
 	 *
 	 * The Espressif Zephyr driver's WIFI_EVENT_SCAN_DONE path clears
 	 * esp32_data.scan_cb on DT instance 0 (SAP). Issuing scan on the STA net_if
-	 * leaves the callback on the wrong instance → scan_done can call NULL →
+	 * leaves the callback on the wrong instance -> scan_done can call NULL ->
 	 * EXCCAUSE 20 / PC 0 in the wifi thread (seen with "WiFi scan: STA iface").
 	 *
 	 * When BLE is the chosen transport we no longer call wifi_ap_stop() mid-session
@@ -398,7 +334,7 @@ static void scan_work_fn(struct k_work *work)
 	struct net_if *scan_if = net_if_get_wifi_sap();
 
 	if (scan_if == NULL) {
-		LOG_WRN("scan: no SAP Wi-Fi interface — empty list");
+		LOG_WRN("scan: no SAP Wi-Fi interface -- empty list");
 		atomic_set(&scan_finished, 1);
 		return;
 	}
@@ -417,10 +353,10 @@ static void scan_work_fn(struct k_work *work)
 	int err = net_mgmt(NET_REQUEST_WIFI_SCAN, scan_if, &params, sizeof(params));
 
 	if (err != 0) {
-		LOG_WRN("WiFi scan request failed (%d) — empty list", err);
+		LOG_WRN("WiFi scan request failed (%d) -- empty list", err);
 		atomic_set(&scan_finished, 1);
 	} else {
-		LOG_INF("WiFi active scan started on SAP net_if (required for esp32 scan_cb)");
+		LOG_DBG("WiFi active scan started on SAP net_if (required for esp32 scan_cb)");
 		k_work_reschedule_for_queue(&s_scan_wq, &s_scan_timeout_work,
 					    K_SECONDS(SCAN_TIMEOUT_SECS));
 	}
@@ -478,12 +414,12 @@ void esp_prov_shared_prescan_after_ap(void)
 	memset(scan_cache, 0, sizeof(scan_cache));
 
 	k_work_schedule_for_queue(&s_scan_wq, &s_scan_dwork, K_MSEC(SCAN_START_DEFER_MS));
-	LOG_INF("WiFi prescan after AP up (Rust-style cache before BLE): first pass in %" PRIu32 " ms",
+	LOG_DBG("WiFi prescan after AP up (cache results before BLE): first pass in %" PRIu32 " ms",
 		(uint32_t)SCAN_START_DEFER_MS);
 
 	while (atomic_get(&scan_finished) == 0) {
 		if (k_uptime_get() > deadline) {
-			LOG_WRN("WiFi prescan timed out — on-demand scan on CmdScanStart");
+			LOG_WRN("WiFi prescan timed out -- on-demand scan on CmdScanStart");
 			(void)k_work_cancel_delayable(&s_scan_dwork);
 			(void)k_work_cancel_delayable(&s_scan_timeout_work);
 			atomic_set(&scan_ap_count, 0);
@@ -494,7 +430,7 @@ void esp_prov_shared_prescan_after_ap(void)
 	}
 
 	atomic_set(&s_scan_prewarmed, 1);
-	LOG_INF("WiFi prescan done: %d AP(s) in cache (BLE uses cache like Rust ble_prov)",
+	LOG_DBG("WiFi prescan done: %d AP(s) in cache (BLE serves CmdScanResult from cache)",
 		(int)atomic_get(&scan_ap_count));
 }
 
@@ -511,7 +447,7 @@ int esp_prov_shared_dispatch_scan(esp_prov_sec1_t *sec1, uint8_t *work, size_t w
 	switch (mt) {
 	case 0U: /* CmdScanStart */
 		if (atomic_get(&s_scan_prewarmed) != 0) {
-			LOG_INF("CmdScanStart: using pre-warmed scan cache (%d APs), no new scan",
+			LOG_DBG("CmdScanStart: using pre-warmed scan cache (%d APs), no new scan",
 				(int)atomic_get(&scan_ap_count));
 		} else {
 			scan_start();

@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: Apache-2.0
  *
- * Protocomm security scheme 1 — adapted from ESP-IDF security1.c (Apache-2.0).
+ * Protocomm security scheme 1 -- adapted from ESP-IDF security1.c (Apache-2.0).
  */
 
 #include "esp_prov_internal.h"
@@ -21,11 +21,16 @@
 
 #include <psa/crypto_values.h>
 
+#include <zephyr/autoconf.h>
+#define LOG_LEVEL CONFIG_DUALKEY_LOG_LEVEL_PROVISIONING
 #include <zephyr/logging/log.h>
 
-LOG_MODULE_REGISTER(esp_prov_sec1, CONFIG_LOG_DEFAULT_LEVEL);
+LOG_MODULE_DECLARE(prov_session, CONFIG_DUALKEY_LOG_LEVEL_PROVISIONING);
 
-/* Single DRBG + entropy for both transports; mbedTLS CTR-DRBG is not thread-safe. */
+/* mbedtls/error.h not always in legacy path; matches MBEDTLS_ERR_CTR_DRBG_ENTROPY_SOURCE_FAILED */
+#define SEC1_CTR_DRBG_ENTROPY_FAIL (-0x0034)
+
+/* Single CTR-DRBG for both transports (not thread-safe -- mutex covers all sec1 use). */
 static K_MUTEX_DEFINE(sec1_crypto_mu);
 
 #define PUBLIC_KEY_LEN 32U
@@ -83,21 +88,39 @@ static int drbg_random(void *ctx, unsigned char *out, size_t len)
 	return mbedtls_ctr_drbg_random(&s_ctr, out, len);
 }
 
+/*
+ * Seed CTR-DRBG with mbedtls_entropy_func (TF-PSA / HAL integration). A prior experiment
+ * seeded only from sys_csrand_get(); that fixed -52 on seed but regressed ECDH with
+ * ecdh_gen_public -141 (PSA/MPI path). Keep mbedtls entropy as the single source here;
+ * retry on transient -52 (SoftAP+BLE coexistence).
+ */
 static int rng_ensure(void)
 {
 	if (s_rng_ok) {
 		return 0;
 	}
-	mbedtls_entropy_init(&s_entropy);
-	mbedtls_ctr_drbg_init(&s_ctr);
-	int err = mbedtls_ctr_drbg_seed(&s_ctr, mbedtls_entropy_func, &s_entropy, NULL, 0);
 
-	if (err != 0) {
-		LOG_ERR("ctr_drbg_seed err %d", err);
-		return -EIO;
+	for (unsigned attempt = 0U; attempt < 10U; attempt++) {
+		mbedtls_entropy_init(&s_entropy);
+		mbedtls_ctr_drbg_init(&s_ctr);
+		int err = mbedtls_ctr_drbg_seed(&s_ctr, mbedtls_entropy_func, &s_entropy, NULL, 0);
+
+		if (err == 0) {
+			s_rng_ok = true;
+			return 0;
+		}
+
+		mbedtls_ctr_drbg_free(&s_ctr);
+		mbedtls_entropy_free(&s_entropy);
+
+		LOG_ERR("ctr_drbg_seed err %d (attempt %u/10)", err, attempt + 1U);
+		if (err != SEC1_CTR_DRBG_ENTROPY_FAIL) {
+			break;
+		}
+		k_msleep(20);
 	}
-	s_rng_ok = true;
-	return 0;
+
+	return -EIO;
 }
 
 static void sec1_reset_nolock(esp_prov_sec1_t *ctx)
@@ -130,6 +153,16 @@ static int sec1_transport_close_nolock(esp_prov_sec1_t *ctx, uint32_t session_id
 	}
 	sec1_reset_nolock(ctx);
 	return 0;
+}
+
+int esp_prov_sec1_rng_prewarm(void)
+{
+	int err;
+
+	k_mutex_lock(&sec1_crypto_mu, K_FOREVER);
+	err = rng_ensure();
+	k_mutex_unlock(&sec1_crypto_mu);
+	return (err == 0) ? 0 : -EIO;
 }
 
 int esp_prov_sec1_transport_open(esp_prov_sec1_t *ctx, uint32_t session_id)
@@ -224,8 +257,8 @@ static int handle_cmd0(esp_prov_sec1_t *s, const uint8_t *inner, size_t inner_le
 	err = mbedtls_ecdh_compute_shared(&grp, &z, &Qp, &d, drbg_random, NULL);
 	if (err != 0) {
 		if (err == PSA_ERROR_INSUFFICIENT_MEMORY) {
-			LOG_ERR("compute_shared: PSA OOM (-141) during ECDH — raise "
-				"CONFIG_HEAP_MEM_POOL_SIZE or reduce Wi‑Fi/MQTT/other heap use");
+			LOG_ERR("compute_shared: PSA OOM (-141) during ECDH -- raise "
+				"CONFIG_HEAP_MEM_POOL_SIZE or reduce Wi-Fi/MQTT/other heap use");
 		} else {
 			LOG_ERR("compute_shared %d", err);
 		}

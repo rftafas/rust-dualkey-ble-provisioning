@@ -9,6 +9,23 @@ User-facing behavior and modes: [product_spec.md](product_spec.md). Build and fl
 
 ---
 
+## Subsystems (ownership + logging)
+
+Firmware is grouped into **six** subsystems. Each has its own Zephyr **compile-time** log level via `CONFIG_DUALKEY_LOG_LEVEL_*` in Kconfig (see **DualKey — subsystems and logging**). Optional future layout (not required today):
+
+| Subsystem | Kconfig level | Typical sources |
+|-----------|----------------|-----------------|
+| **1 — Provisioning** | `DUALKEY_LOG_LEVEL_PROVISIONING` | `src/esp_prov/*` |
+| **2 — Pairing** | `DUALKEY_LOG_LEVEL_PAIRING` | `hog_conn.c` (SMP / bond policy) |
+| **3 — MQTT + config HTTP** | `DUALKEY_LOG_LEVEL_MQTT` | `dualkey_mqtt.c`, `mqtt_http.c`, `mqtt_settings.c` |
+| **4 — BLE HID** | `DUALKEY_LOG_LEVEL_BLE_HID` | `hog_gatt.c`, `hog_adv.c`, `dualkey_hid.c` |
+| **5 — App controller** | `DUALKEY_LOG_LEVEL_APP_CONTROLLER` | `main.c`, `app_coordinator.c`, `dualkey_wifi_sta.c` |
+| **6 — Platform** | `DUALKEY_LOG_LEVEL_PLATFORM` | `buttons.c`, `led_app.c`, `app_wdt.c` |
+
+**Global ceiling:** `CONFIG_LOG_MAX_LEVEL` must be at least as high as the highest subsystem level (typically **4** if any domain uses debug).
+
+---
+
 ## Session controller vs provisioning routine
 
 **Public API:** `esp_prov_run()`, `esp_prov_run_logged()` (returns **esp_prov_result**), `esp_prov_cancel()` (thread), `esp_prov_cancel_isr()` (ISR-safe), and `CONFIG_ESP_PROV_SESSION_TIMEOUT_SEC`.

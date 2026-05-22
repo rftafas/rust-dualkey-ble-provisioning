@@ -7,7 +7,7 @@
 #include "esp_prov.h"
 #include "esp_prov_internal.h"
 #include "prov_controller.h"
-#include "bt_hid/dualkey_hid.h"
+#include "dualkey_wifi_sta.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <zephyr/autoconf.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/atomic.h>
@@ -26,17 +27,17 @@
 #include <zephyr/net/wifi_mgmt.h>
 #include <zephyr/random/random.h>
 
-LOG_MODULE_REGISTER(esp_prov_run, CONFIG_LOG_DEFAULT_LEVEL);
+LOG_MODULE_REGISTER(prov_softap, CONFIG_DUALKEY_LOG_LEVEL_PROVISIONING);
 
 #if IS_ENABLED(CONFIG_ESP_PROV_SOFTAP_NET_HEX)
-/* Multi-line hex (16 bytes/line) for DNS/TCP peek — LOG_INF each line. */
+/* Multi-line hex (16 bytes/line) for DNS/TCP peek -- debug only. */
 static void prov_net_hexdump(const char *tag, const uint8_t *data, size_t len)
 {
 	const size_t row = 16U;
 	char line[3U * 16U + 4U];
 
 	if (len == 0U) {
-		LOG_INF("%s (empty)", tag);
+		LOG_DBG("%s (empty)", tag);
 		return;
 	}
 	for (size_t off = 0U; off < len; off += row) {
@@ -46,7 +47,7 @@ static void prov_net_hexdump(const char *tag, const uint8_t *data, size_t len)
 		for (size_t i = 0U; i < n && p + 4U < sizeof(line); i++) {
 			p += (size_t)snprintf(line + p, sizeof(line) - p, "%02x ", data[off + i]);
 		}
-		LOG_INF("%s +%04u: %s", tag, (unsigned int)off, line);
+		LOG_DBG("%s +%04u: %s", tag, (unsigned int)off, line);
 	}
 }
 
@@ -61,17 +62,20 @@ static void prov_tcp_peek_log(int cfd, const char *tag, size_t max_len)
 		return;
 	}
 	if (n == 0) {
-		LOG_INF("%s MSG_PEEK 0 bytes (no queued data yet)", tag);
+		LOG_DBG("%s MSG_PEEK 0 bytes (no queued data yet)", tag);
 		return;
 	}
-	LOG_INF("%s MSG_PEEK %d byte(s) (not consumed)", tag, n);
+	LOG_DBG("%s MSG_PEEK %d byte(s) (not consumed)", tag, n);
 	prov_net_hexdump(tag, buf, (size_t)n);
 }
 #endif
 
-/* SoftAP HTTP body hex preview — same Kconfig gate as esp_prov_trace_* / BLE PDU trace. */
-#if IS_ENABLED(CONFIG_ESP_PROV_APP_TRACE) || IS_ENABLED(CONFIG_ESP_PROV_PKT_LOG) ||                \
-	IS_ENABLED(CONFIG_ESP_PROV_CONSOLE_PROBE)
+/* SoftAP HTTP body hex preview -- payload bytes only, gated on the same "Packet sniffing"
+ * Kconfig choice as the BLE payload hex inside esp_prov_trace_app() (CONFIG_ESP_PROV_APP_TRACE,
+ * set only by ESP_PROV_DIAG_PACKETS). Extended debug (ESP_PROV_DIAG_EXTENDED -> PKT_LOG) is the
+ * lighter PDU-summary tier and must not emit raw payload bytes -- the choice's help text warns
+ * "may expose credentials". */
+#if IS_ENABLED(CONFIG_ESP_PROV_APP_TRACE)
 static void http_log_hex(const char *tag, const uint8_t *d, size_t n)
 {
 	char line[32U * 3U + 4U];
@@ -79,27 +83,39 @@ static void http_log_hex(const char *tag, const uint8_t *d, size_t n)
 	size_t pos = 0U;
 
 	if (n == 0U) {
-		LOG_INF("HTTP %s len=0", tag);
+		LOG_DBG("HTTP %s len=0", tag);
 		return;
 	}
 	show = MIN(n, 32U);
 	for (size_t i = 0U; i < show && pos + 3U < sizeof(line); i++) {
 		pos += (size_t)snprintf(line + pos, sizeof(line) - pos, "%02x ", d[i]);
 	}
-	LOG_INF("HTTP %s len=%zu hex %s", tag, n, line);
+	LOG_DBG("HTTP %s len=%zu hex %s", tag, n, line);
 	if (n > show) {
-		LOG_INF("HTTP %s … (%zu more bytes)", tag, n - show);
+		LOG_DBG("HTTP %s ... (%zu more bytes)", tag, n - show);
 	}
 }
 #endif
 
 #define LISTEN_PORT     80
 /* Android / Chrome may probe HTTPS on the resolved "internet check" IP before or
- * instead of HTTP :80 — accept and drop so we see TCP (TLS handshake will fail; PoP uses :80).
+ * instead of HTTP :80 -- accept and drop so we see TCP (TLS handshake will fail; PoP uses :80).
  */
 #define TLS_PROBE_PORT 443
 #define HTTP_HDR_MAX    600
 #define HTTP_BODY_MAX   4096
+
+/*
+ * SoftAP HTTP per-session scratch (~13.5 KiB total) lives on the prov-http worker
+ * stack (see CONFIG_ESP_PROV_HTTP_WORKER_STACK_SIZE in prj.conf): hdr + body + resp
+ * in http_handle_client(), plus an extra work[HTTP_BODY_MAX] declared inside the
+ * prov-config / prov-scan branches (mutually exclusive within one HTTP request).
+ *
+ * The earlier heap-backed prov_http_scratch (~13.5 KiB k_malloc) competed with the
+ * Wi-Fi adapter's wifi_malloc() on CONFIG_HEAP_MEM_POOL_SIZE during AP+BLE peaks
+ * and starved RX buffers as soon as a phone joined SoftAP -- see journal entry
+ * "SoftAP regression: prov scratch on heap starved Wi-Fi adapter (2026-04-29)".
+ */
 
 static struct net_if *s_ap;
 static uint32_t s_cookie_id;
@@ -161,11 +177,11 @@ static void dhcp_lease_trace_cb(struct net_if *iface, struct dhcpv4_addr_slot *l
 	(void)net_addr_ntop(AF_INET, &lease->addr, addrstr, sizeof(addrstr));
 	dhcp_format_client_id(cidstr, sizeof(cidstr), &lease->client_id);
 
-	LOG_INF("DHCP server [+%lld ms] slot: %s | IPv4 %s | %s | lease_time=%u s", (long long)now_ms,
+	LOG_DBG("DHCP server [+%lld ms] slot: %s | IPv4 %s | %s | lease_time=%u s", (long long)now_ms,
 		st, addrstr, cidstr, (unsigned int)lease->lease_time);
 
 	if (lease->state == DHCPV4_SERVER_ADDR_ALLOCATED) {
-		LOG_INF("DHCP server: assigned %s to %s (fully bound)", addrstr, cidstr);
+		LOG_DBG("DHCP server: assigned %s to %s (fully bound)", addrstr, cidstr);
 	}
 }
 
@@ -177,16 +193,16 @@ static void prov_log_dhcp_leases(const char *reason)
 		return;
 	}
 
-	LOG_INF("DHCP server: lease snapshot (%s), pool %s .. +%u addr(s):", reason,
+	LOG_DBG("DHCP server: lease snapshot (%s), pool %s .. +%u addr(s):", reason,
 		CONFIG_ESP_PROV_SOFTAP_DHCP_POOL_BASE, (unsigned int)CONFIG_NET_DHCPV4_SERVER_ADDR_COUNT);
 	if (net_dhcpv4_server_foreach_lease(s_ap, dhcp_lease_trace_cb, &c) != 0) {
 		LOG_WRN("DHCP server: foreach_lease failed (server not running on s_ap?)");
 		return;
 	}
 	if (c.slots == 0) {
-		LOG_INF("DHCP server: no active lease slots yet (no Discover seen or all FREE)");
+		LOG_DBG("DHCP server: no active lease slots yet (no Discover seen or all FREE)");
 	} else if (c.allocated == 0) {
-		LOG_INF("DHCP server: no ALLOCATED lease yet (Offer may be pending or TX failed)");
+		LOG_DBG("DHCP server: no ALLOCATED lease yet (Offer may be pending or TX failed)");
 	}
 }
 
@@ -215,27 +231,27 @@ static void ap_events_handler(struct net_mgmt_event_callback *cb, uint64_t mgmt_
 	if (mgmt_event == NET_EVENT_WIFI_AP_STA_CONNECTED) {
 		const struct wifi_ap_sta_info *sta = (const struct wifi_ap_sta_info *)cb->info;
 
-		LOG_INF("AP-STA joined: %02x:%02x:%02x:%02x:%02x:%02x",
+		LOG_DBG("AP-STA joined: %02x:%02x:%02x:%02x:%02x:%02x",
 			sta->mac[0], sta->mac[1], sta->mac[2],
 			sta->mac[3], sta->mac[4], sta->mac[5]);
-		LOG_INF("DHCP server: Wi-Fi client associated (L2); waiting for Discover/Request on UDP/67");
+		LOG_DBG("DHCP server: Wi-Fi client associated (L2); waiting for Discover/Request on UDP/67");
 		prov_log_dhcp_leases("immediately after L2 join");
 		(void)k_work_reschedule(&s_dhcp_lease_dump_work, K_MSEC(800));
 		(void)k_work_reschedule(&s_dhcp_lease_dump_work_late, K_MSEC(2500));
 	} else if (mgmt_event == NET_EVENT_WIFI_AP_STA_DISCONNECTED) {
 		const struct wifi_ap_sta_info *sta = (const struct wifi_ap_sta_info *)cb->info;
 
-		LOG_INF("AP-STA left: %02x:%02x:%02x:%02x:%02x:%02x",
+		LOG_DBG("AP-STA left: %02x:%02x:%02x:%02x:%02x:%02x",
 			sta->mac[0], sta->mac[1], sta->mac[2],
 			sta->mac[3], sta->mac[4], sta->mac[5]);
-		LOG_INF("DHCP server: Wi-Fi client disassociated (L2); lease may time out or clear on stop");
+		LOG_DBG("DHCP server: Wi-Fi client disassociated (L2); lease may time out or clear on stop");
 		(void)k_work_cancel_delayable(&s_dhcp_lease_dump_work);
 		(void)k_work_cancel_delayable(&s_dhcp_lease_dump_work_late);
 		prov_log_dhcp_leases("after STA left");
 	} else if (mgmt_event == NET_EVENT_WIFI_AP_ENABLE_RESULT) {
-		LOG_INF("AP enable result event received");
+		LOG_DBG("AP enable result event received");
 	} else if (mgmt_event == NET_EVENT_WIFI_AP_DISABLE_RESULT) {
-		LOG_INF("AP disable result event received");
+		LOG_DBG("AP disable result event received");
 	}
 }
 
@@ -307,10 +323,10 @@ static int enable_dhcp_and_ip(void)
 #if defined(CONFIG_NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL_URI)
 	if (sizeof(CONFIG_NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL_URI) > 1U &&
 	    CONFIG_NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL_URI[0] != '\0') {
-		LOG_INF("DHCP Offer/ACK include opt114 (RFC8910): %s",
+		LOG_DBG("DHCP Offer/ACK include opt114 (RFC8910): %s",
 			CONFIG_NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL_URI);
 	} else {
-		LOG_WRN("DHCP opt114 URI empty — set CONFIG_NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL_URI");
+		LOG_WRN("DHCP opt114 URI empty -- set CONFIG_NET_DHCPV4_SERVER_OPTION_CAPTIVE_PORTAL_URI");
 	}
 #endif
 
@@ -319,7 +335,7 @@ static int enable_dhcp_and_ip(void)
 
 /* After bind(): associate socket with the SoftAP iface. In APSTA, plain bind() can leave
  * TCP/UDP on the wrong iface; SO_BINDTODEVICE needs the *interface* name (e.g. wlan1), not
- * the devicetree label from dev->name (e.g. wifi_ap) — that yields errno=ENOENT (2).
+ * the devicetree label from dev->name (e.g. wifi_ap) -- that yields errno=ENOENT (2).
  */
 static void prov_sock_bind_to_sap_iface(int fd)
 {
@@ -337,7 +353,7 @@ static void prov_sock_bind_to_sap_iface(int fd)
 	nlen = net_if_get_name(s_ap, ifname, sizeof(ifname));
 	if (nlen <= 0 || ifname[0] == '\0') {
 #if IS_ENABLED(CONFIG_NET_INTERFACE_NAME)
-		LOG_WRN("net_if_get_name(SAP) nlen=%d — set CONFIG_NET_INTERFACE_NAME=y", nlen);
+		LOG_WRN("net_if_get_name(SAP) nlen=%d -- set CONFIG_NET_INTERFACE_NAME=y", nlen);
 #else
 		LOG_DBG("SO_BINDTODEVICE skipped (need CONFIG_NET_INTERFACE_NAME for iface name)");
 #endif
@@ -349,7 +365,7 @@ static void prov_sock_bind_to_sap_iface(int fd)
 	if (zsock_setsockopt(fd, SOL_SOCKET, ZSOCK_SO_BINDTODEVICE, &ifr, sizeof(ifr)) != 0) {
 		LOG_WRN("SO_BINDTODEVICE(%s) errno=%d", ifr.ifr_name, errno);
 	} else {
-		LOG_INF("SO_BINDTODEVICE ok %s", ifr.ifr_name);
+		LOG_DBG("SO_BINDTODEVICE ok %s", ifr.ifr_name);
 	}
 }
 
@@ -381,9 +397,9 @@ static void wifi_ap_stop(void)
 }
 
 /* Unblock prov-http / prov-dns: shutdown active client + listeners (idempotent). Thread
- * context only — ISR callers must use esp_prov_cancel_isr() (no zsock_* from ISR).
+ * context only -- ISR callers must use esp_prov_cancel_isr() (no zsock_* from ISR).
  *
- * On ESP32 Wi‑Fi offload, zsock_shutdown() alone may not wake a blocked zsock_recv() on
+ * On ESP32 Wi-Fi offload, zsock_shutdown() alone may not wake a blocked zsock_recv() on
  * the accepted client quickly; zsock_close() after a CAS is required so cancel/timeout
  * reliably tears down (see journal).
  */
@@ -401,9 +417,9 @@ static void prov_shutdown_http_client_socket(void)
 	}
 }
 
-/* Like the HTTP client fd: on ESP32 Wi‑Fi offload, shutdown alone may not release the
+/* Like the HTTP client fd: on ESP32 Wi-Fi offload, shutdown alone may not release the
  * UDP port; close is required so a later provisioning session can bind :53 again.
- * Only one of prov-dns or teardown may close — atomic_cas matches prov_shutdown_http_client_socket.
+ * Only one of prov-dns or teardown may close -- atomic_cas matches prov_shutdown_http_client_socket.
  */
 static void prov_shutdown_dns_socket(void)
 {
@@ -435,10 +451,20 @@ static void softap_shutdown_work_fn(struct k_work *work)
 	ARG_UNUSED(work);
 
 	prov_shutdown_prov_sockets();
-	/* Do not wifi_ap_stop() here: BLE /prov-scan must use SAP net_if; tearing AP
+	/*
+	 * BLE-wins teardown: join prov-http and prov-dns so their stack-resident HTTP
+	 * scratch (~13.5 KiB on prov-http) is reclaimed before the BLE protocomm path
+	 * consumes deep mbedTLS stacks. Both threads see s_softap_abandoned via
+	 * prov_http_dns_abort() and exit promptly after the sockets above are shut.
+	 * The joins are idempotent: routine teardown re-joins and gets 0 immediately
+	 * if the threads are already finished.
+	 *
+	 * Do not wifi_ap_stop() here: BLE /prov-scan must use SAP net_if; tearing AP
 	 * down mid-session then scanning on STA faulted the esp32 driver (PC 0).
-	 * AP + DHCP stay up until esp_prov_routine_run() teardown; HTTP/DNS are off.
+	 * AP + DHCP stay up until esp_prov_routine_run() teardown.
 	 */
+	(void)k_thread_join(&http_thread_data, K_SECONDS(10));
+	(void)k_thread_join(&dns_thread_data, K_SECONDS(5));
 }
 
 static void ble_stop_only_work_fn(struct k_work *work)
@@ -462,7 +488,7 @@ bool esp_prov_try_select_ble(void)
 		s_transport_choice = ESP_PROV_TP_BLE;
 		k_mutex_unlock(&s_transport_mu);
 		atomic_set(&s_softap_abandoned, 1);
-		LOG_INF("Provisioning: BLE transport selected — stopping SoftAP HTTP/DNS "
+		LOG_INF("Provisioning: BLE transport selected -- stopping SoftAP HTTP/DNS "
 			"(AP left up for scan; full AP stop at session end)");
 		(void)k_work_submit(&softap_shutdown_work);
 		return true;
@@ -481,7 +507,7 @@ void esp_prov_try_select_softap(void)
 	if (s_transport_choice == ESP_PROV_TP_NONE) {
 		s_transport_choice = ESP_PROV_TP_SOFTAP;
 		k_mutex_unlock(&s_transport_mu);
-		LOG_INF("Provisioning: SoftAP transport selected — stopping BLE provisioning");
+		LOG_INF("Provisioning: SoftAP transport selected -- stopping BLE provisioning");
 		(void)k_work_submit(&ble_stop_only_work);
 		return;
 	}
@@ -714,19 +740,19 @@ static bool send_all(int fd, const void *data, size_t len)
 static bool respond_bin(int fd, const void *body, size_t blen, bool set_cookie, bool connection_close)
 {
 	char head[192];
-	char wdesc[80];
 
 #if IS_ENABLED(CONFIG_ESP_PROV_APP_TRACE) || IS_ENABLED(CONFIG_ESP_PROV_PKT_LOG) ||                \
 	IS_ENABLED(CONFIG_ESP_PROV_CONSOLE_PROBE)
+	char wdesc[80];
+
 	snprintf(wdesc, sizeof(wdesc), "http TX 200 octet-stream cookie=%d", set_cookie ? 1 : 0);
 	esp_prov_trace_app(wdesc, "TX", body, blen);
 #endif
 
-	LOG_INF("HTTP TX 200 octet-stream body_len=%zu set_cookie=%c sid=%" PRIu32 "%s", blen,
+	LOG_DBG("HTTP TX 200 octet-stream body_len=%zu set_cookie=%c sid=%" PRIu32 "%s", blen,
 		set_cookie ? 'Y' : 'N', set_cookie ? s_cookie_id : 0U,
 		connection_close ? " Connection: close" : "");
-#if IS_ENABLED(CONFIG_ESP_PROV_APP_TRACE) || IS_ENABLED(CONFIG_ESP_PROV_PKT_LOG) ||                \
-	IS_ENABLED(CONFIG_ESP_PROV_CONSOLE_PROBE)
+#if IS_ENABLED(CONFIG_ESP_PROV_APP_TRACE)
 	http_log_hex("TX body preview", body, blen);
 #endif
 
@@ -832,7 +858,7 @@ static bool path_matches(const char *path, const char *ep)
 	}
 }
 
-/** True for "/" or "/?query" — some OSes probe the gateway root before /generate_204. */
+/** True for "/" or "/?query" -- some OSes probe the gateway root before /generate_204. */
 static bool path_is_captive_root(const char *path)
 {
 	if (path == NULL || path[0] != '/') {
@@ -853,7 +879,7 @@ static bool ensure_session(int fd, const char *hdr, bool *set_cookie_out,
 	*set_cookie_out = false;
 
 	/* First POST on a *new* TCP: match cookie to prior connection, or start fresh.
-	 * Later POSTs on the *same* TCP (keep-alive, no Cookie): keep sec1 — matches
+	 * Later POSTs on the *same* TCP (keep-alive, no Cookie): keep sec1 -- matches
 	 * Rust wifi_ap.rs and avoids resetting crypto after /prov-session. */
 	if (!first_sec_request_on_connection) {
 		same = true;
@@ -865,14 +891,14 @@ static bool ensure_session(int fd, const char *hdr, bool *set_cookie_out,
 		uint32_t prev_sid = s_cookie_id;
 
 		if (s_have_cookie) {
-			LOG_INF("HTTP sec1: closing transport sid=%" PRIu32, prev_sid);
+			LOG_DBG("HTTP sec1: closing transport sid=%" PRIu32, prev_sid);
 			(void)esp_prov_sec1_transport_close(sec, prev_sid);
 		}
 		do {
 			s_cookie_id = sys_rand32_get();
 		} while (s_cookie_id == 0U);
 
-		LOG_INF("HTTP sec1: transport_open sid=%" PRIu32 " (Set-Cookie on response)", s_cookie_id);
+		LOG_DBG("HTTP sec1: transport_open sid=%" PRIu32 " (Set-Cookie on response)", s_cookie_id);
 		if (esp_prov_sec1_transport_open(sec, s_cookie_id) != 0) {
 			LOG_WRN("HTTP sec1: transport_open failed");
 			return false;
@@ -880,7 +906,7 @@ static bool ensure_session(int fd, const char *hdr, bool *set_cookie_out,
 		s_have_cookie = true;
 		*set_cookie_out = true;
 	} else if (first_sec_request_on_connection) {
-		LOG_INF("HTTP sec1: reuse sid=%" PRIu32 " (Cookie on new TCP)", s_cookie_id);
+		LOG_DBG("HTTP sec1: reuse sid=%" PRIu32 " (Cookie on new TCP)", s_cookie_id);
 	}
 	return true;
 }
@@ -1033,7 +1059,7 @@ static void dns_server_thread(void *p1, void *p2, void *p3)
 
 		if (add_a) {
 			tx[w++] = 0xC0;
-			tx[w++] = 0x0C; /* name pointer → offset 12 */
+			tx[w++] = 0x0C; /* name pointer -> offset 12 */
 			tx[w++] = 0x00;
 			tx[w++] = 0x01; /* type A */
 			tx[w++] = 0x00;
@@ -1053,7 +1079,12 @@ static void dns_server_thread(void *p1, void *p2, void *p3)
 
 		dns_qname_log_str(rx, len, qn, sizeof(qn));
 		(void)net_addr_ntop(AF_INET, &from.sin_addr, dcli, sizeof(dcli));
-		LOG_INF("DNS RX from %s len=%d qtype=%u qname=%s %s", dcli, len, (unsigned int)qtype, qn,
+		/* Visible at INF: confirms phone is using us as DNS -- Android sends
+		 * connectivitycheck.gstatic.com / clients3.google.com / etc. before HTTP
+		 * captive probe. If this never appears, the phone never picked up our
+		 * DHCP DNS option (CONFIG_NET_DHCPV4_SERVER_OPTION_DNS_ADDRESS).
+		 */
+		LOG_DBG("DNS RX from %s len=%d qtype=%u qname=%s %s", dcli, len, (unsigned int)qtype, qn,
 			add_a ? "-> A " CONFIG_ESP_PROV_SOFTAP_IPV4_GATEWAY : "-> empty (not A)");
 
 #if IS_ENABLED(CONFIG_ESP_PROV_SOFTAP_NET_HEX)
@@ -1086,6 +1117,9 @@ static void http_handle_client(int cfd)
 	char hdr[HTTP_HDR_MAX + 1];
 	uint8_t body[HTTP_BODY_MAX];
 	uint8_t resp[HTTP_HDR_MAX + HTTP_BODY_MAX];
+	const size_t hdr_cap = sizeof(hdr);
+	const size_t body_cap = sizeof(body);
+	const size_t resp_cap = sizeof(resp);
 	esp_prov_sec1_t *sec = esp_prov_sec1_http();
 	bool first_sec_ensure = true;
 	bool logged_first_hdr_fail = false;
@@ -1104,20 +1138,20 @@ static void http_handle_client(int cfd)
 			break;
 		}
 
-		int hret = read_http_headers(cfd, hdr, sizeof(hdr) - 1U, &hn);
+		int hret = read_http_headers(cfd, hdr, hdr_cap - 1U, &hn);
 
 		if (hret != 0) {
 #if IS_ENABLED(CONFIG_ESP_PROV_HTTP_CLOSE_AFTER_PROTO_VER)
 			if (expect_peer_close_next_hdr && hret == -ECONNRESET &&
 			    !esp_prov_shared_stop_requested()) {
-				LOG_INF("HTTP: peer closed TCP after /proto-ver (Connection: close — expected)");
+				LOG_DBG("HTTP: peer closed TCP after /proto-ver (Connection: close -- expected)");
 				expect_peer_close_next_hdr = false;
 				break;
 			}
 			expect_peer_close_next_hdr = false;
 #endif
 			if (esp_prov_shared_stop_requested() && hret == -ECONNRESET) {
-				LOG_INF("HTTP: header read aborted (provisioning cancel)");
+				LOG_DBG("HTTP: header read aborted (provisioning cancel)");
 			} else {
 				LOG_WRN("HTTP: header read end/err ret=%d%s", hret,
 					(hret == -ECONNRESET) ? " (EOF/peer close)" : "");
@@ -1166,7 +1200,7 @@ static void http_handle_client(int cfd)
 		uint32_t ck_sid = 0U;
 		int ck = header_cookie_session(hdr, &ck_sid);
 
-		LOG_INF("HTTP #%u: %s %s hdr_bytes=%zu clen=%d cookie=%s sid=%" PRIu32, req_num, method,
+		LOG_DBG("HTTP #%u: %s %s hdr_bytes=%zu clen=%d cookie=%s sid=%" PRIu32, req_num, method,
 			path, hn, clen, ck == 1 ? "yes" : (ck == 0 ? "no" : "?"),
 			ck == 1 ? ck_sid : 0U);
 
@@ -1179,7 +1213,7 @@ static void http_handle_client(int cfd)
 		 * cellular.  Must be checked before the proto-ver GET handler.
 		 *
 		 * Use HTTP/1.0 + Content-Length: 0 (Rust wifi_ap parity). HTTP/1.1 with
-		 * Connection: close confused some Android builds (captive check flaps →
+		 * Connection: close confused some Android builds (captive check flaps ->
 		 * "no internet" / cellular bypass). HTTP/1.0 implies close after response
 		 * without extra headers.
 		 */
@@ -1198,7 +1232,12 @@ static void http_handle_client(int cfd)
 			};
 
 			if (path_is_captive_root(path)) {
-				LOG_INF("DNS-captive: 204 for GET / (root probe)");
+				/* Debug-only: confirms we replied 204 to a phone's
+				 * connectivity probe (Android / iOS / Windows). Without this
+				 * the OS shows "no internet" or falls back to cellular and the
+				 * Espressif app can't open /proto-ver.
+				 */
+				LOG_DBG("HTTP TX 204 captive (root probe GET /)");
 				if (!send_all(cfd, r204_captive, sizeof(r204_captive) - 1)) {
 					LOG_WRN("HTTP TX 204 captive root: send failed");
 				}
@@ -1206,11 +1245,9 @@ static void http_handle_client(int cfd)
 			} else {
 				for (int i = 0; captive_paths[i] != NULL; i++) {
 					if (strstr(path, captive_paths[i]) != NULL) {
-						LOG_INF("DNS-captive: 204 for %s", path);
+						LOG_DBG("HTTP TX 204 captive (path=%s)", path);
 						if (!send_all(cfd, r204_captive, sizeof(r204_captive) - 1)) {
 							LOG_WRN("HTTP TX 204 captive: send failed");
-						} else {
-							LOG_INF("HTTP: captive 204 (HTTP/1.0) — closing TCP so /proto-ver can connect");
 						}
 						end_tcp_after_captive = true;
 						break;
@@ -1224,11 +1261,16 @@ static void http_handle_client(int cfd)
 			 * read_http_headers() on this idle captive socket while the Espressif app
 			 * opens another TCP for /proto-ver (second SYN sits in listen backlog).
 			 */
-			LOG_INF("HTTP: end captive TCP — accept loop can take protocomm client");
+			LOG_DBG("HTTP: end captive TCP -- accept loop can take protocomm client");
 			break;
 		}
 
 		if (strcmp(method, "GET") == 0 && path_matches(path, "proto-ver")) {
+			/* Visible at INF: this is the milestone where the Espressif app
+			 * has finished its connectivity check and started protocomm. After
+			 * this, the SoftAP transport is auto-selected and BLE is stopped.
+			 */
+			LOG_INF("HTTP RX GET /proto-ver (Espressif app reached protocomm)");
 #if IS_ENABLED(CONFIG_ESP_PROV_APP_TRACE) || IS_ENABLED(CONFIG_ESP_PROV_PKT_LOG) ||                \
 	IS_ENABLED(CONFIG_ESP_PROV_CONSOLE_PROBE)
 			esp_prov_trace_app("http RX GET /proto-ver", "RX", NULL, 0);
@@ -1248,9 +1290,9 @@ static void http_handle_client(int cfd)
 			goto next_req;
 		}
 
-		if ((size_t)clen > sizeof(body)) {
-			LOG_WRN("HTTP #%u: Content-Length %d too large (max %zu) — no response", req_num, clen,
-				sizeof(body));
+		if ((size_t)clen > body_cap) {
+			LOG_WRN("HTTP #%u: Content-Length %d too large (max %zu) -- no response", req_num, clen,
+				body_cap);
 			esp_prov_trace_note("http: invalid Content-Length (no response)");
 			break;
 		}
@@ -1278,8 +1320,7 @@ static void http_handle_client(int cfd)
 		}
 
 		if (clen > 0) {
-#if IS_ENABLED(CONFIG_ESP_PROV_APP_TRACE) || IS_ENABLED(CONFIG_ESP_PROV_PKT_LOG) ||                \
-	IS_ENABLED(CONFIG_ESP_PROV_CONSOLE_PROBE)
+#if IS_ENABLED(CONFIG_ESP_PROV_APP_TRACE)
 			http_log_hex("RX POST body", body, (size_t)clen);
 #endif
 		}
@@ -1292,11 +1333,11 @@ static void http_handle_client(int cfd)
 #if IS_ENABLED(CONFIG_ESP_PROV_HTTP_CLOSE_AFTER_PROTO_VER)
 			respond_bin(cfd, ESP_PROV_JSON_PROTO_VER, strlen(ESP_PROV_JSON_PROTO_VER), false, true);
 			expect_peer_close_next_hdr = true;
-			LOG_INF("HTTP #%u: POST /proto-ver done — Connection: close; next /prov-session on new TCP",
+			LOG_DBG("HTTP #%u: POST /proto-ver done -- Connection: close; next /prov-session on new TCP",
 				req_num);
 #else
 			respond_bin(cfd, ESP_PROV_JSON_PROTO_VER, strlen(ESP_PROV_JSON_PROTO_VER), false, false);
-			LOG_INF("HTTP #%u: POST /proto-ver done — same TCP open, blocking for next request "
+			LOG_DBG("HTTP #%u: POST /proto-ver done -- same TCP open, blocking for next request "
 				"(e.g. /prov-session; quiet here is normal)",
 				req_num);
 #endif
@@ -1306,7 +1347,7 @@ static void http_handle_client(int cfd)
 		bool set_ck = false;
 
 		if (!ensure_session(cfd, hdr, &set_ck, first_sec_ensure)) {
-			LOG_WRN("HTTP #%u: ensure_session failed — no response sent", req_num);
+			LOG_WRN("HTTP #%u: ensure_session failed -- no response sent", req_num);
 			esp_prov_trace_note("http: ensure_session failed (no response)");
 			break;
 		}
@@ -1323,15 +1364,15 @@ static void http_handle_client(int cfd)
 			esp_prov_trace_app("http RX POST /prov-session", "RX", body, (size_t)clen);
 #endif
 			err = esp_prov_sec1_process_session(sec, body, (size_t)clen, ESP_PROV_DEFAULT_POP,
-							    resp, sizeof(resp), &rlen);
+							    resp, resp_cap, &rlen);
 			if (err == 0) {
-				LOG_INF("HTTP #%u prov-session: sec1 OK → resp_len=%zu", req_num, rlen);
+				LOG_DBG("HTTP #%u prov-session: sec1 OK -> resp_len=%zu", req_num, rlen);
 				respond_bin(cfd, resp, rlen, set_ck, false);
 			} else {
 				/* Rust/ESP app: Sec0 fallback so client can retry (same as BLE path). */
-				LOG_WRN("HTTP #%u prov-session: sec1_process err=%d → Sec0 fallback", req_num,
+				LOG_WRN("HTTP #%u prov-session: sec1_process err=%d -> Sec0 fallback", req_num,
 					err);
-				esp_prov_trace_note("http: prov-session sec1 error → Sec0 fallback");
+				esp_prov_trace_note("http: prov-session sec1 error -> Sec0 fallback");
 				respond_bin(cfd, session_sec0, sizeof(session_sec0), set_ck, false);
 			}
 		} else if (path_matches(path, "prov-config")) {
@@ -1339,7 +1380,7 @@ static void http_handle_client(int cfd)
 			bool finished = false;
 
 			if (!esp_prov_sec1_is_ready(sec)) {
-				LOG_WRN("HTTP #%u prov-config: sec1 not ready — no response", req_num);
+				LOG_WRN("HTTP #%u prov-config: sec1 not ready -- no response", req_num);
 				esp_prov_trace_note("http: prov-config before session ready (no response)");
 				break;
 			}
@@ -1358,27 +1399,27 @@ static void http_handle_client(int cfd)
 				esp_prov_trace_note("http: prov-config decrypt/apply failed (no response)");
 				break;
 			}
-			err = esp_prov_shared_dispatch_config(sec, work, (size_t)clen, resp, sizeof(resp),
+			err = esp_prov_shared_dispatch_config(sec, work, (size_t)clen, resp, resp_cap,
 							      &rlen, &finished);
 			if (err == 0 && esp_prov_sec1_apply(sec, resp, rlen) != 0) {
 				err = -1;
 			}
 			if (err == 0) {
-				LOG_INF("HTTP #%u prov-config: dispatch OK finished=%d resp_len=%zu", req_num,
+				LOG_DBG("HTTP #%u prov-config: dispatch OK finished=%d resp_len=%zu", req_num,
 					finished ? 1 : 0, rlen);
 				(void)respond_bin(cfd, resp, rlen, set_ck, false);
 				if (finished) {
 					esp_prov_shared_signal_finished();
 				}
 			} else {
-				LOG_WRN("HTTP #%u prov-config: dispatch failed — no response", req_num);
+				LOG_WRN("HTTP #%u prov-config: dispatch failed -- no response", req_num);
 				esp_prov_trace_note("http: prov-config dispatch failed (no response)");
 			}
 		} else if (path_matches(path, "prov-scan")) {
 			uint8_t work[HTTP_BODY_MAX];
 
 			if (!esp_prov_sec1_is_ready(sec)) {
-				LOG_WRN("HTTP #%u prov-scan: sec1 not ready — no response", req_num);
+				LOG_WRN("HTTP #%u prov-scan: sec1 not ready -- no response", req_num);
 				esp_prov_trace_note("http: prov-scan before session ready (no response)");
 				break;
 			}
@@ -1397,16 +1438,16 @@ static void http_handle_client(int cfd)
 				esp_prov_trace_note("http: prov-scan decrypt/apply failed (no response)");
 				break;
 			}
-			err = esp_prov_shared_dispatch_scan(sec, work, (size_t)clen, resp, sizeof(resp),
+			err = esp_prov_shared_dispatch_scan(sec, work, (size_t)clen, resp, resp_cap,
 							    &rlen);
 			if (err == 0 && esp_prov_sec1_apply(sec, resp, rlen) != 0) {
 				err = -1;
 			}
 			if (err == 0) {
-				LOG_INF("HTTP #%u prov-scan: dispatch OK resp_len=%zu", req_num, rlen);
+				LOG_DBG("HTTP #%u prov-scan: dispatch OK resp_len=%zu", req_num, rlen);
 				respond_bin(cfd, resp, rlen, set_ck, false);
 			} else {
-				LOG_WRN("HTTP #%u prov-scan: dispatch failed — no response", req_num);
+				LOG_WRN("HTTP #%u prov-scan: dispatch failed -- no response", req_num);
 				esp_prov_trace_note("http: prov-scan dispatch failed (no response)");
 			}
 		} else {
@@ -1417,7 +1458,7 @@ next_req:
 		;
 	}
 
-	LOG_INF("HTTP TCP session end (handled %u request(s))", http_req_count);
+	LOG_DBG("HTTP TCP session end (handled %u request(s))", http_req_count);
 }
 
 static void http_server_thread(void *p1, void *p2, void *p3)
@@ -1433,7 +1474,7 @@ static void http_server_thread(void *p1, void *p2, void *p3)
 		return;
 	}
 
-	LOG_INF("HTTP server thread running, poll TCP :%u%s (INF idle log every 10s if no client)",
+	LOG_DBG("HTTP server thread running, poll TCP :%u%s (idle log every 10s if no client)",
 		LISTEN_PORT, (s_tls_probe_fd >= 0) ? " and :443 (HTTPS probes)" : "");
 
 	while (!prov_http_dns_abort()) {
@@ -1463,7 +1504,7 @@ static void http_server_thread(void *p1, void *p2, void *p3)
 
 			if (now - last_idle_log >= (int64_t)MSEC_PER_SEC * 10LL) {
 				last_idle_log = now;
-				LOG_INF("HTTP: listen idle (no new inbound TCP on :%u%s in last ~10s). "
+				LOG_DBG("HTTP: listen idle (no new inbound TCP on :%u%s in last ~10s). "
 					"PoP is HTTP :%u; bursts of :443 are captive TLS probes, not this timer.",
 					LISTEN_PORT, (s_tls_probe_fd >= 0) ? "/:443" : "", LISTEN_PORT);
 			}
@@ -1474,8 +1515,8 @@ static void http_server_thread(void *p1, void *p2, void *p3)
 			int tfd = zsock_accept(s_tls_probe_fd, NULL, NULL);
 
 			if (tfd >= 0) {
-				LOG_INF("TCP accept on :%u (TLS/HTTPS probe to poisoned DNS IP) — "
-					"closing (no TLS server; open Espressif app → SoftAP uses HTTP :%u)",
+				LOG_DBG("TCP accept on :%u (TLS/HTTPS probe to poisoned DNS IP) -- "
+					"closing (no TLS server; open Espressif app -> SoftAP uses HTTP :%u)",
 					TLS_PROBE_PORT, LISTEN_PORT);
 #if IS_ENABLED(CONFIG_ESP_PROV_SOFTAP_NET_HEX)
 				prov_tcp_peek_log(tfd, "TCP:443", 256U);
@@ -1512,8 +1553,11 @@ static void http_server_thread(void *p1, void *p2, void *p3)
 			char ipstr[NET_IPV4_ADDR_LEN];
 
 			(void)net_addr_ntop(AF_INET, &peer.sin_addr, ipstr, sizeof(ipstr));
-			LOG_INF("HTTP TCP peer %s:%u — this IPv4 is the phone's address on SoftAP "
-				"(from DHCP lease; use for protocomm REST)",
+			/* Debug-only: proves the phone reached our HTTP listener via
+			 * SoftAP (separate from BLE GATT). If you see DHCP allocation but
+			 * no HTTP accept, the phone associated but never opened TCP :80.
+			 */
+			LOG_DBG("HTTP TCP accept from %s:%u (SoftAP client)",
 				ipstr, (unsigned int)ntohs(peer.sin_port));
 		} else {
 			LOG_WRN("HTTP accept: getpeername failed or not IPv4");
@@ -1535,7 +1579,7 @@ static void http_server_thread(void *p1, void *p2, void *p3)
 
 		(void)zsock_setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &ctv, sizeof(ctv));
 		(void)zsock_setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &ctv, sizeof(ctv));
-		LOG_INF("HTTP: awaiting request headers (SO_RCVTIMEO=%lums, SO_SNDTIMEO=same, NODELAY=on)",
+		LOG_DBG("HTTP: awaiting request headers (SO_RCVTIMEO=%lums, SO_SNDTIMEO=same, NODELAY=on)",
 			(long)(ctv.tv_sec * 1000 + ctv.tv_usec / 1000));
 
 		atomic_set(&s_http_cfd, cfd);
@@ -1572,7 +1616,7 @@ void esp_prov_cancel(void)
 {
 	esp_prov_shared_stop_request();
 	/* Thread path: preemptive socket shutdown before work runs (ISR must use
-	 * esp_prov_cancel_isr() — no zsock_* there).
+	 * esp_prov_cancel_isr() -- no zsock_* there).
 	 */
 	prov_shutdown_prov_sockets();
 	(void)k_work_submit(&prov_abort_net_work);
@@ -1580,13 +1624,19 @@ void esp_prov_cancel(void)
 
 bool esp_prov_user_cancel_may_run(void)
 {
-#if CONFIG_ESP_PROV_USER_CANCEL_COOLDOWN_MS <= 0
-	return true;
-#else
+	/*
+	 * Until the prov routine marks session ready (SoftAP + HTTP/DNS + BLE path up),
+	 * s_user_cancel_ok_after_ms stays -1 -- must ignore cancel (GPIO IRQ and short press).
+	 * CONFIG_ESP_PROV_USER_CANCEL_COOLDOWN_MS == 0 only removes the *extra* delay after
+	 * that point; it must not skip this gate (otherwise noise during bring-up cancels).
+	 */
 	if (s_user_cancel_ok_after_ms < 0) {
 		return false;
 	}
+#if CONFIG_ESP_PROV_USER_CANCEL_COOLDOWN_MS > 0
 	return k_uptime_get() >= s_user_cancel_ok_after_ms;
+#else
+	return true;
 #endif
 }
 
@@ -1617,8 +1667,28 @@ int esp_prov_routine_run(struct esp_wifi_credentials *out)
 	k_mutex_unlock(&s_transport_mu);
 	atomic_clear(&s_softap_abandoned);
 
-	LOG_INF("Prov routine: delaying 2 s (RF/coexistence settle) before SoftAP bring-up");
+	LOG_DBG("Prov routine: delaying 2 s (RF/coexistence settle) before SoftAP bring-up");
 	k_sleep(K_SECONDS(2));
+
+	/*
+	 * Pre-seed CTR-DRBG in this calm RF window. Without this, the first
+	 * esp_prov_sec1_transport_open() runs from ble_connected on the BT RX thread
+	 * while SoftAP is pumping packets, and mbedtls_entropy_func returns -52
+	 * (MBEDTLS_ERR_ENTROPY_SOURCE_FAILED) -- the BLE central is then dropped before
+	 * any protocomm exchange. rng_ensure() is one-shot, so a successful prewarm
+	 * here means later transport_open() calls (HTTP and BLE) skip the seed
+	 * entirely. Keep it before AP enable / scan / BLE adv: HID adv is suspended
+	 * by app_coordinator before this work item starts, no central is connected
+	 * (ACL drained pre-handoff), no scan is in flight, so the entropy source can
+	 * deliver. On failure we log and continue -- transport_open() will retry under
+	 * the existing fallback path.
+	 */
+	if (esp_prov_sec1_rng_prewarm() != 0) {
+		LOG_WRN("sec1: RNG prewarm failed in calm window -- first transport_open will retry "
+			"(see references/journal.md: ctr_drbg_seed -52)");
+	} else {
+		LOG_DBG("sec1: CTR-DRBG seeded in calm window (BLE/HTTP transport_open will reuse)");
+	}
 
 	/* SoftAP bring-up matches samples/net/wifi/apsta_mode (see references/esp32_wifi_apsta.md):
 	 *   1. Configure AP IPv4 + netmask + gw + start DHCPv4 server on s_ap
@@ -1629,12 +1699,12 @@ int esp_prov_routine_run(struct esp_wifi_credentials *out)
 	 * AP enable (esp32_wifi_scan() calls esp_wifi_start(); that ordering caused EXCCAUSE 28).
 	 *
 	 * After AP is up, esp_prov_shared_prescan_after_ap() runs one scan (SAP net_if) and fills
-	 * the cache — same idea as Rust wifi_ap::scan_wifi_for_prov before serving HTTP/BLE, and
+	 * the cache -- same idea as Rust wifi_ap::scan_wifi_for_prov before serving HTTP/BLE, and
 	 * as BLE-only path in Rust (ble_prov uses cached_scan_results(), no RF scan during GATT).
 	 *
 	 * ESP32 APSTA on Zephyr requires a local patch to drivers/wifi/esp32/src/esp_wifi_drv.c
 	 * (SAP/STA state, TX iface, AP RX timing).  Re-apply after west update from
-	 * references/patches/esp32-wifi-drv-apsta.patch — see references/esp32_wifi_apsta.md. */
+	 * references/patches/esp32-wifi-drv-apsta.patch -- see references/esp32_wifi_apsta.md. */
 
 	s_ap = net_if_get_wifi_sap();
 	if (s_ap == NULL) {
@@ -1662,7 +1732,7 @@ int esp_prov_routine_run(struct esp_wifi_credentials *out)
 	esp_prov_shared_prescan_after_ap();
 
 	LOG_INF("SoftAP \"" ESP_PROV_SOFTAP_SSID "\" at %s", CONFIG_ESP_PROV_SOFTAP_IPV4_GATEWAY);
-	LOG_INF("SAP iface %p up=%d carrier=%d",
+	LOG_DBG("SAP iface %p up=%d carrier=%d",
 		s_ap, (int)net_if_is_up(s_ap), (int)net_if_is_carrier_ok(s_ap));
 
 	listen_fd = zsock_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -1681,14 +1751,15 @@ int esp_prov_routine_run(struct esp_wifi_credentials *out)
 	sin.sin_port = htons(LISTEN_PORT);
 	/* Bind to SoftAP address (matches Rust embassy-net: AP-only listener). With APSTA,
 	 * INADDR_ANY can leave the stack accepting in a way that fails to deliver TCP to :80
-	 * for phone → 192.168.4.1 in some Zephyr + Wi‑Fi offload combinations.
+	 * for phone -> 192.168.4.1 in some Zephyr + Wi-Fi offload combinations.
 	 */
 	if (net_addr_pton(AF_INET, CONFIG_ESP_PROV_SOFTAP_IPV4_GATEWAY, &sin.sin_addr) != 0) {
 		LOG_ERR("inet_pton %s", CONFIG_ESP_PROV_SOFTAP_IPV4_GATEWAY);
 		goto cleanup_sock;
 	}
+
 	if (zsock_bind(listen_fd, (struct sockaddr *)&sin, sizeof(sin)) != 0) {
-		LOG_WRN("bind %s:%d failed errno=%d — retry INADDR_ANY",
+		LOG_WRN("bind %s:%d failed errno=%d -- retry INADDR_ANY",
 			CONFIG_ESP_PROV_SOFTAP_IPV4_GATEWAY, LISTEN_PORT, errno);
 		sin.sin_addr.s_addr = htonl(INADDR_ANY);
 		if (zsock_bind(listen_fd, (struct sockaddr *)&sin, sizeof(sin)) != 0) {
@@ -1715,7 +1786,7 @@ int esp_prov_routine_run(struct esp_wifi_credentials *out)
 				prov_sock_bind_to_sap_iface(tfd);
 				if (zsock_listen(tfd, 2) == 0) {
 					s_tls_probe_fd = tfd;
-					LOG_INF("TCP :%u listen (HTTPS captive probes; close w/o TLS — app uses HTTP :%u)",
+					LOG_DBG("TCP :%u listen (HTTPS captive probes; close w/o TLS -- app uses HTTP :%u)",
 						TLS_PROBE_PORT, LISTEN_PORT);
 				} else {
 					LOG_WRN(":443 listen failed errno=%d", errno);
@@ -1770,6 +1841,9 @@ int esp_prov_routine_run(struct esp_wifi_credentials *out)
 	}
 
 	esp_prov_shared_stop_request();
+	/* k_thread_join is idempotent: if BLE-wins teardown already joined these threads
+	 * (softap_shutdown_work_fn extension), the second call returns 0 immediately.
+	 */
 	(void)k_thread_join(&http_thread_data, K_SECONDS(30));
 	(void)k_thread_join(&dns_thread_data, K_SECONDS(5));
 
@@ -1782,7 +1856,7 @@ int esp_prov_routine_run(struct esp_wifi_credentials *out)
 
 	if (ble_up) {
 		esp_prov_ble_stop();
-		dualkey_hid_resume_after_provisioning();
+		/* HID resume is owned by app_coordinator_on_provisioning_finished(). */
 	}
 
 	if (listen_fd >= 0) {
@@ -1790,7 +1864,13 @@ int esp_prov_routine_run(struct esp_wifi_credentials *out)
 	}
 
 	net_mgmt_del_event_callback(&s_ap_events_cb);
+	/* #region radio-state checkpoint */
+	dualkey_wifi_sta_log_radio_state("session-end pre-wifi_ap_stop");
+	/* #endregion */
 	wifi_ap_stop();
+	/* #region radio-state checkpoint */
+	dualkey_wifi_sta_log_radio_state("session-end post-wifi_ap_stop");
+	/* #endregion */
 	esp_prov_sec1_reset(esp_prov_sec1_http());
 	esp_prov_sec1_reset(esp_prov_sec1_ble());
 	if (s_have_cookie) {

@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Provisioning session controller: wall-clock limit and join on a dedicated
- * routine thread (see references/provisioning.md). Not a public API — only
+ * routine thread (see references/provisioning.md). Not a public API -- only
  * esp_prov_run() calls this.
  */
 

@@ -1,11 +1,10 @@
 /*
  * SPDX-License-Identifier: Apache-2.0
  *
- * WS2812: LED strip controller (commands + frame) + connectivity hues.
+ * WS2812: LED strip renderer -- modals + commanded per-pixel RGB + per-key dim.
  */
 
 #include "led_app.h"
-#include "bt_hid/dualkey_hid.h"
 
 #include <string.h>
 
@@ -15,18 +14,14 @@
 #include <zephyr/drivers/led_strip.h>
 #include <zephyr/kernel.h>
 #include <zephyr/irq.h>
+#define LOG_LEVEL CONFIG_DUALKEY_LOG_LEVEL_PLATFORM
 #include <zephyr/logging/log.h>
-#include <zephyr/net/net_if.h>
-#include <zephyr/net/net_ip.h>
-#include <zephyr/net/net_mgmt.h>
-#include <zephyr/net/wifi.h>
-#include <zephyr/net/wifi_mgmt.h>
 #include <zephyr/sys/util.h>
 
-LOG_MODULE_REGISTER(led_app, CONFIG_LOG_DEFAULT_LEVEL);
+LOG_MODULE_REGISTER(led_app);
 
 #if IS_ENABLED(CONFIG_DUALKEY_LED_COMMAND_TRACE)
-#define LED_CMD_TRACE(...) LOG_INF(__VA_ARGS__)
+#define LED_CMD_TRACE(...) LOG_DBG(__VA_ARGS__)
 #else
 #define LED_CMD_TRACE(...) ((void)0)
 #endif
@@ -40,7 +35,7 @@ LOG_MODULE_REGISTER(led_app, CONFIG_LOG_DEFAULT_LEVEL);
 
 BUILD_ASSERT(STRIP_PIXEL == 2, "DualKey expects a 2-pixel WS2812 chain");
 
-/* Physical strip order vs logical key0=key1/WiFi, key2/BT (chain order swap). */
+/* Physical strip order vs logical key0=WiFi, key1=BT (chain order swap). */
 #define LED_PIXEL_FOR_KEY(k) (1U - (uint8_t)(k))
 
 /* Dim multiplier when logical LED is OFF (~55/255 equivalent). */
@@ -57,14 +52,24 @@ static struct led_rgb pixels[STRIP_PIXEL];
 
 static bool s_led_logical_on[2];
 
-/* Controller state (base hues + solid/blink mode). */
-static struct led_rgb s_base[2];
+/* Per-pixel base RGB commanded by app_coordinator (connectivity); modals override render path. */
+static uint8_t s_wifi_r = 80U;
+static uint8_t s_wifi_g = 0U;
+static uint8_t s_wifi_b = 0U;
+static uint8_t s_bt_r = 80U;
+static uint8_t s_bt_g = 0U;
+static uint8_t s_bt_b = 0U;
+#if IS_ENABLED(CONFIG_DUALKEY_LED_COMMAND_TRACE)
+static uint8_t s_trace_last_wr, s_trace_last_wg, s_trace_last_wb;
+static uint8_t s_trace_last_br, s_trace_last_bg, s_trace_last_bb;
+static bool s_trace_conn_init;
+#endif
+
 static bool s_solid_lit = true;
 static enum led_ctrl_mode s_mode = LED_CTRL_SOLID;
 
 static bool s_prov_modal;
 static bool s_bt_pair_modal;
-static bool s_wifi_degraded_cmd;
 static bool s_blue_phase;
 static struct k_work_delayable s_blink_work;
 
@@ -74,67 +79,11 @@ static void blink_fn(struct k_work *work)
 
 	s_blue_phase = !s_blue_phase;
 	(void)k_work_reschedule(&s_blink_work, K_MSEC(CONFIG_DUALKEY_LED_BLINK_MS));
-}
-
-static bool sta_has_ipv4(void)
-{
-	struct net_if *sta = net_if_get_wifi_sta();
-
-	if (sta == NULL) {
-		return false;
-	}
-	return net_if_ipv4_get_global_addr(sta, NET_ADDR_PREFERRED) != NULL;
-}
-
-static bool sta_wifi_associated(void)
-{
-	struct net_if *sta = net_if_get_wifi_sta();
-	struct wifi_iface_status st = {0};
-
-	if (sta == NULL) {
-		return false;
-	}
-	if (net_mgmt(NET_REQUEST_WIFI_IFACE_STATUS, sta, &st, sizeof(st)) != 0) {
-		return false;
-	}
-	return (st.state >= WIFI_STATE_ASSOCIATED) && (st.state <= WIFI_STATE_COMPLETED);
-}
-
-/** Wi‑Fi pixel: green / yellow / red. */
-static void wifi_status_rgb(uint8_t *r, uint8_t *g, uint8_t *b)
-{
-	if (sta_has_ipv4()) {
-		s_wifi_degraded_cmd = false;
-		*r = 0U;
-		*g = 80U;
-		*b = 0U;
-	} else if (s_wifi_degraded_cmd || sta_wifi_associated()) {
-		*r = 80U;
-		*g = 80U;
-		*b = 0U;
-	} else {
-		*r = 80U;
-		*g = 0U;
-		*b = 0U;
-	}
-}
-
-/** BT pixel: green / yellow / red. */
-static void bt_status_rgb(uint8_t *r, uint8_t *g, uint8_t *b)
-{
-	if (dualkey_hid_is_connected()) {
-		*r = 0U;
-		*g = 80U;
-		*b = 0U;
-	} else if (dualkey_hid_is_bonded()) {
-		*r = 80U;
-		*g = 80U;
-		*b = 0U;
-	} else {
-		*r = 80U;
-		*g = 0U;
-		*b = 0U;
-	}
+	/* Intentionally do not call render() here: blink_fn runs on the system workqueue, and
+	 * render() irq_lock()s around SPI/WS2812 -- that contended with BLE host work on the
+	 * same queue and correlated with connect/disconnect churn during SoftAP+BLE prov.
+	 * dualkey_led_poll() (main loop) refreshes the strip often enough for the modal.
+	 */
 }
 
 static void apply_rgb_scaled(struct led_rgb *px, uint8_t r, uint8_t g, uint8_t b, bool key_on)
@@ -146,7 +95,6 @@ static void apply_rgb_scaled(struct led_rgb *px, uint8_t r, uint8_t g, uint8_t b
 	px->b = (uint8_t)((unsigned int)b * mul / 255U);
 }
 
-/* Modal pairing blue (both pixels same). */
 static void modal_blue_rgb(bool lit, uint8_t *r, uint8_t *g, uint8_t *b)
 {
 	if (lit) {
@@ -160,29 +108,6 @@ static void modal_blue_rgb(bool lit, uint8_t *r, uint8_t *g, uint8_t *b)
 	}
 }
 
-static void led_ctrl_apply_set_color_per(uint8_t r0, uint8_t g0, uint8_t b0, uint8_t r1, uint8_t g1,
-					 uint8_t b1)
-{
-	s_base[0].r = r0;
-	s_base[0].g = g0;
-	s_base[0].b = b0;
-	s_base[1].r = r1;
-	s_base[1].g = g1;
-	s_base[1].b = b1;
-}
-
-static void led_ctrl_apply_on(void)
-{
-	s_mode = LED_CTRL_SOLID;
-	s_solid_lit = true;
-}
-
-static void led_ctrl_apply_blink(void)
-{
-	s_mode = LED_CTRL_BLINK;
-}
-
-/** Build pixels[] from controller + per-key logical on. */
 static void frame_to_pixels(void)
 {
 	unsigned int k;
@@ -204,9 +129,9 @@ static void frame_to_pixels(void)
 
 	for (k = 0U; k < 2U; k++) {
 		struct led_rgb *px = &pixels[LED_PIXEL_FOR_KEY(k)];
-		uint8_t r = s_base[k].r;
-		uint8_t g = s_base[k].g;
-		uint8_t b = s_base[k].b;
+		uint8_t r = (k == 0U) ? s_wifi_r : s_bt_r;
+		uint8_t g = (k == 0U) ? s_wifi_g : s_bt_g;
+		uint8_t b = (k == 0U) ? s_wifi_b : s_bt_b;
 
 		apply_rgb_scaled(px, r, g, b, s_led_logical_on[k]);
 	}
@@ -214,15 +139,11 @@ static void frame_to_pixels(void)
 
 static void render(void)
 {
-	uint8_t rw, gw, bw, rb, gb, bb;
-
 	if (s_prov_modal || s_bt_pair_modal) {
-		led_ctrl_apply_blink();
+		s_mode = LED_CTRL_BLINK;
 	} else {
-		wifi_status_rgb(&rw, &gw, &bw);
-		bt_status_rgb(&rb, &gb, &bb);
-		led_ctrl_apply_set_color_per(rw, gw, bw, rb, gb, bb);
-		led_ctrl_apply_on();
+		s_mode = LED_CTRL_SOLID;
+		s_solid_lit = true;
 	}
 
 	frame_to_pixels();
@@ -244,7 +165,6 @@ void dualkey_led_init(void)
 	k_work_init_delayable(&s_blink_work, blink_fn);
 
 	memset(pixels, 0, sizeof(pixels));
-	memset(s_base, 0, sizeof(s_base));
 	if (device_is_ready(strip)) {
 		unsigned int ik = irq_lock();
 
@@ -268,11 +188,37 @@ void dualkey_led_set_provisioning(bool active)
 	render();
 }
 
-void dualkey_led_set_wifi_degraded(bool degraded)
+void dualkey_led_set_connectivity_pixels(uint8_t wifi_r, uint8_t wifi_g, uint8_t wifi_b,
+					 uint8_t bt_r, uint8_t bt_g, uint8_t bt_b)
 {
-	LED_CMD_TRACE("cmd: wifi_degraded degraded=%d", (int)degraded);
-	s_wifi_degraded_cmd = degraded;
-	render();
+#if IS_ENABLED(CONFIG_DUALKEY_LED_COMMAND_TRACE)
+	if (!s_trace_conn_init || wifi_r != s_trace_last_wr || wifi_g != s_trace_last_wg ||
+	    wifi_b != s_trace_last_wb || bt_r != s_trace_last_br || bt_g != s_trace_last_bg ||
+	    bt_b != s_trace_last_bb) {
+		LED_CMD_TRACE("cmd: connectivity_pixels wifi=%u,%u,%u bt=%u,%u,%u", (unsigned int)wifi_r,
+			      (unsigned int)wifi_g, (unsigned int)wifi_b, (unsigned int)bt_r,
+			      (unsigned int)bt_g, (unsigned int)bt_b);
+		s_trace_last_wr = wifi_r;
+		s_trace_last_wg = wifi_g;
+		s_trace_last_wb = wifi_b;
+		s_trace_last_br = bt_r;
+		s_trace_last_bg = bt_g;
+		s_trace_last_bb = bt_b;
+		s_trace_conn_init = true;
+	}
+#endif
+	s_wifi_r = wifi_r;
+	s_wifi_g = wifi_g;
+	s_wifi_b = wifi_b;
+	s_bt_r = bt_r;
+	s_bt_g = bt_g;
+	s_bt_b = bt_b;
+#if IS_ENABLED(CONFIG_DUALKEY_LOG_LED_CONNECTIVITY_EACH_FRAME)
+	LOG_INF("LED: connectivity_pixels wifi=%u,%u,%u bt=%u,%u,%u", (unsigned int)wifi_r,
+		(unsigned int)wifi_g, (unsigned int)wifi_b, (unsigned int)bt_r, (unsigned int)bt_g,
+		(unsigned int)bt_b);
+#endif
+	/* Caller (main loop) invokes dualkey_led_poll() immediately after. */
 }
 
 void dualkey_led_set_bt_pairing(bool active)

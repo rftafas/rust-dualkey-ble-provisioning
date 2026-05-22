@@ -8,10 +8,11 @@
 #include <string.h>
 
 #include <zephyr/autoconf.h>
+#define LOG_LEVEL CONFIG_DUALKEY_LOG_LEVEL_MQTT
 #include <zephyr/logging/log.h>
 #include <zephyr/settings/settings.h>
 
-LOG_MODULE_REGISTER(mqtt_settings, CONFIG_LOG_DEFAULT_LEVEL);
+LOG_MODULE_REGISTER(mqtt_settings);
 
 static struct dualkey_mqtt_config s_cfg;
 

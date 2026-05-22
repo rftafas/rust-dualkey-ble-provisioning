@@ -11,9 +11,10 @@
 
 #include <zephyr/autoconf.h>
 #include <zephyr/kernel.h>
+#define LOG_LEVEL CONFIG_DUALKEY_LOG_LEVEL_PROVISIONING
 #include <zephyr/logging/log.h>
 
-LOG_MODULE_REGISTER(prov_ctrl, CONFIG_LOG_DEFAULT_LEVEL);
+LOG_MODULE_DECLARE(prov_session, CONFIG_DUALKEY_LOG_LEVEL_PROVISIONING);
 
 struct prov_routine_ctx {
 	struct esp_wifi_credentials *out;
@@ -47,10 +48,8 @@ int prov_controller_run_blocking(struct esp_wifi_credentials *out)
 		return ESP_PROV_ERR_INTERNAL;
 	}
 
-#if defined(ESP_PROV_USER_MILESTONES)
-	LOG_INF("Provisioning controller: routine thread starting (session limit %u s)",
+	LOG_DBG("Provisioning controller: routine thread starting (session limit %u s)",
 		(unsigned int)CONFIG_ESP_PROV_SESSION_TIMEOUT_SEC);
-#endif
 
 	k_thread_create(&prov_routine_thread, prov_routine_stack,
 			K_THREAD_STACK_SIZEOF(prov_routine_stack), prov_routine_thread_fn, &ctx, NULL,
@@ -77,14 +76,10 @@ int prov_controller_run_blocking(struct esp_wifi_credentials *out)
 	}
 
 	if (wall_clock_expired) {
-#if defined(ESP_PROV_USER_MILESTONES)
 		LOG_INF("Provisioning controller: session ended after wall-clock limit");
-#endif
 		return ESP_PROV_ERR_TIMEOUT;
 	}
 
-#if defined(ESP_PROV_USER_MILESTONES)
-	LOG_INF("Provisioning controller: routine exited (result=%d)", ctx.result);
-#endif
+	LOG_DBG("Provisioning controller: routine exited (result=%d)", ctx.result);
 	return ctx.result;
 }

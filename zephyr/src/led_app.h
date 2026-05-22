@@ -1,11 +1,10 @@
 /*
  * SPDX-License-Identifier: Apache-2.0
  *
- * WS2812: dual-pixel strip controller (per-pixel WiFi vs BT base hues, solid vs blink,
- * per-key dim) + modal blue for provisioning / BT pairing. **dualkey_led_poll()** applies
- * connectivity-derived colors. Callers pass explicit logical on/off (**slave**); pairing /
- * WiFi hue policy (degraded command, modals) lives in **app_coordinator.c**.
- * Optional **CONFIG_DUALKEY_LED_COMMAND_TRACE**: LOG_INF on each **dualkey_led_*** API entry.
+ * WS2812: dual-pixel strip **renderer** (solid vs blink modals, per-key dim).
+ * **Connectivity base RGB** (Wi-Fi / BT pixels) is commanded by **app_coordinator.c**
+ * via **dualkey_led_set_connectivity_pixels**; this module does not
+ * query Wi-Fi or HID. Optional **CONFIG_DUALKEY_LED_COMMAND_TRACE**: LOG_INF on API entry.
  */
 
 #ifndef LED_APP_H
@@ -16,19 +15,20 @@
 
 void dualkey_led_init(void);
 
-/** Call from main loop ~BUTTONS_POLL_MS. */
+/** Call from main loop ~BUTTONS_POLL_MS (updates strip from last commanded state). */
 void dualkey_led_poll(void);
 
 void dualkey_led_set_provisioning(bool active);
 void dualkey_led_set_bt_pairing(bool active);
 
 /**
- * Coordinator command: Wi‑Fi pixel shows yellow (degraded) when set and STA has no
- * global IPv4 yet; cleared automatically once IPv4 is preferred, or by coordinator.
+ * Base RGB for both status pixels (Wi-Fi key 0, BT key 1). Called from
+ * app_coordinator connectivity policy (single render per update).
  */
-void dualkey_led_set_wifi_degraded(bool degraded);
+void dualkey_led_set_connectivity_pixels(uint8_t wifi_r, uint8_t wifi_g, uint8_t wifi_b,
+				       uint8_t bt_r, uint8_t bt_g, uint8_t bt_b);
 
-/** Set logical LED state for key 0 or 1 (drives strip dimming vs Wi‑Fi/BT base hues). */
+/** Set logical LED state for key 0 or 1 (drives strip dimming vs base hues). */
 void dualkey_led_set_key_logical(uint8_t key_idx, bool on);
 
 /** Logical on/off used for MQTT (not WS2812 hue / blink). */

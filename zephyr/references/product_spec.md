@@ -133,35 +133,35 @@ After the device is provisioned (has WiFi), a **config page** is available to se
 
 ## Buttons and LEDs
 
-Two momentary push buttons and two LEDs. Each button toggles its LED between on and off and reports state on MQTT; **every toggle** from a button press is reported to Home Assistant so HA reflects the LED state. MQTT payloads follow **Home Assistant** conventions for easy integration.
+Two momentary push buttons and two **WS2812** pixels (one logical LED per key). On the **device**, the strip is **synaptic feedback** so you can *see* the **bistable** state without looking at Home Assistant: **brightness** encodes toggle on/off (dimmer when that key’s logical LED is **off**, brighter when **on**). **Colour (hue)** encodes **connection status** — Wi‑Fi health on one pixel, Bluetooth/HID on the other (green / yellow / red; see [Connectivity status](#connectivity-status-device-local-normal-operation)). Each physical press **toggles** that key’s bistable state. MQTT carries only **`PRESS`** and retained **`ON`**/**`OFF`** for automations and dashboards; it does not carry hue. The firmware **does not** subscribe to MQTT — **Home Assistant does not control LEDs** over MQTT.
 
-### MQTT payloads (Home Assistant)
+### MQTT roles (Home Assistant–friendly)
 
-| Role | Convention | Payload / state | Reference |
-|------|------------|-----------------|-----------|
-| **Key / button press** | [HA MQTT Button](https://www.home-assistant.io/integrations/button.mqtt/) | Publish **`PRESS`** on each physical press (default `payload_press`). | Button press event for HA triggers / automations. |
-| **LED state** | [HA MQTT Light](https://www.home-assistant.io/integrations/light.mqtt/) | Publish **`ON`** / **`OFF`** on state topic (defaults `payload_on` / `payload_off`). For RGB LEDs, expose **color** per HA MQTT Light so users can set color from HA; device stores and applies **last color** when turning ON. | LED/backlight state in HA. |
+| Role | Payload / topic | In Home Assistant |
+|------|-------------------|-------------------|
+| **Button press** | **`PRESS`** on `dualkey/button/{0,1}/action` (one message per press, not retained) | **Trigger** — e.g. [MQTT trigger](https://www.home-assistant.io/docs/automation/trigger/#mqtt-trigger) in an automation. If you only need to kick off an action, **press is enough**. |
+| **LED logical state** | **`ON`** / **`OFF`** on `dualkey/led/{0,1}/state` (**retained**) | **Binary sensor** — [MQTT Binary Sensor](https://www.home-assistant.io/integrations/binary_sensor.mqtt/) with default `payload_on` / `payload_off`. Shows stable on/off for dashboards or automations on **state change**. Not a controllable light: there is no `command_topic`. |
 
-- **Key**: One message per press with payload **PRESS** (optionally on a dedicated topic per button for HA button entities).
-- **LED**: State topic per LED with payload **ON** or **OFF** (and color when RGB, per HA MQTT Light); use retain if needed so HA restores state after restart. Each button-driven LED state change is published to the LED state topic so Home Assistant stays in sync.
+- **Press** is not the same as the HA **`button`** platform where HA sends commands *to* a device — here the device **publishes** events for you to trigger on.
+- **LED** topics mirror **logical toggle** (**ON**/**`OFF`**), not **hue** — hue is connection status on the hardware only.
 
 ### Behavior (per button/LED pair)
 
 | Event        | MQTT                    | LED   |
 |-------------|--------------------------|-------|
-| First press | Publish state "ON"       | ON    |
-| Second press| Publish state "OFF"      | OFF   |
+| First press | Publish **PRESS** + state **ON**  | ON    |
+| Second press| Publish **PRESS** + state **OFF** | OFF   |
 
-- Each button acts as a **toggle** for its LED and for the state reported on MQTT.
-- **LED status** is reported as **ON** or **OFF** on the state topic (Home Assistant MQTT Light convention).
+- Each button is a **toggle** for its LED; every toggle publishes **PRESS** and the new **ON**/**OFF** state.
+- Use **PRESS** when you only need a momentary **trigger**; use **LED state** when you need a visible or logical **bistable** on/off.
 
 ### RGB LEDs and color (WS2812)
 
-If the LED is RGB (WS2812): expose **color** in Home Assistant via the HA MQTT Light color capability so users can set color from HA. On the **device** (key), behavior is **on/off using last color** (no per-key color UI in v1). The device stores and applies the last color when turning the LED ON.
+**Two visual layers (same pixels):** (1) **Brightness** — synaptic feedback for the **bistable** toggle (per key). (2) **Hue** — **connection status** for that pixel’s link (Wi‑Fi vs Bluetooth), not the MQTT on/off. The **logical** toggle is published on MQTT as **`ON`**/**`OFF`** only — **no** RGB/HSV topics in v1. Home Assistant does not drive strip colour or brightness over MQTT.
 
 #### Connectivity status (device-local, normal operation)
 
-Firmware uses a small **LED controller** (base color per pixel, solid vs blink, per-key dim) and the **app** sets hues from live state.
+Firmware maps **hue** from live link state; **brightness** still follows logical on/off (dim vs bright) on top of that hue.
 
 **Pixel 0 (button 1 / Wi‑Fi side)**
 
@@ -181,19 +181,19 @@ Firmware uses a small **LED controller** (base color per pixel, solid vs blink, 
 
 NVS bond or Wi‑Fi credentials alone do **not** show green without the corresponding live link.
 
-Each pixel’s **brightness** reflects that button’s logical LED ON/OFF (dim when OFF, brighter when ON).
+Each pixel’s **brightness** is the **synaptic** cue for that key’s **bistable** state (dim when logical OFF, brighter when ON); **hue** is connectivity only.
 
 While **WiFi provisioning** or **Bluetooth pairing** is active, both pixels **blink blue**. **main** maps button gestures to policy; **buttons** only emit press/long-hold events.
 
-Example (Home Assistant–friendly):
+Example topics:
 
 ```text
-# Key press (each physical press)
-Topic:   e.g. dualkey/button/1/action   (or per your topic scheme)
+# Trigger: one PRESS per physical press
+Topic:   dualkey/button/1/action
 Payload: PRESS
 
-# LED state (toggle state)
-Topic:   e.g. dualkey/led/1/state
+# Bistable state (retained): ON/OFF for binary sensor
+Topic:   dualkey/led/1/state
 Payload: ON  |  OFF
 ```
 
@@ -244,6 +244,7 @@ When the device is **connected by Bluetooth to a computer** and **not in provisi
 - **Stack**: **Zephyr RTOS**; application code under [`../src/`](../src/). Wi‑Fi (STA + SoftAP for provisioning), **Bluetooth LE** (provisioning GATT + HID), **MQTT** client (Zephyr networking), **HTTP** server for the MQTT config page, **settings** or NVS-like storage for credentials and MQTT options.
 - **Provisioning**: Espressif **protocomm** over **SoftAP + HTTP** and **BLE GATT** concurrently (see [provisioning.md](provisioning.md)). SSID and BLE name **`PROV_DualKey`**. Protocol: sec1 (Curve25519 + AES-256-CTR), WiFi config + scan protobuf. Phone app: **ESP BLE Provisioning** (**SoftAP** or **BLE** transport). Implementation is **Zephyr-native** under [`../src/esp_prov/`](../src/esp_prov/); applications include only **`esp_prov/esp_prov.h`** (Kconfig-tunable timeouts and worker stack).
 - **MQTT**: Zephyr MQTT client; config from NVS (set via config page). Reconnect to broker when WiFi is restored after disconnect. When WiFi or the broker is unavailable, key press and LED state MQTT messages are **dropped** (not queued) until connected.
+- **Logging (serial / integrator)** — Severity follows **audience**: **ERR** = hard failures (consumer escalation); **WRN** = field attention (e.g. starting provisioning, saved Wi‑Fi profile but not on AP, factory reset); **INF** = integrator timeline (provisioning transport/session milestones, post‑join IPv4 summary); **DBG** = developer detail (HTTP per-request, packet traces, key/LED trace when enabled). **Per-subsystem compile levels** use `CONFIG_DUALKEY_LOG_LEVEL_*` (see [provisioning.md](provisioning.md) — Subsystems); **`CONFIG_LOG_MAX_LEVEL`** must cover the highest chosen level. **`DUALKEY_APP_LOG_LEVEL`** only toggles optional *content* (e.g. key-press / lifecycle strings), not those numeric levels.
 - **Environment**: See [env_setup.md](env_setup.md) for west, Zephyr SDK, and build/flash.
 
 ---
@@ -265,8 +266,8 @@ When the device is **connected by Bluetooth to a computer** and **not in provisi
 | ESP-IDF WiFi provisioning | [docs](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-reference/provisioning/wifi_provisioning.html) |
 | esp-idf-provisioning-android | [GitHub](https://github.com/espressif/esp-idf-provisioning-android) |
 | M5DualKey-UserDemo (pinout, behavior) | [GitHub](https://github.com/m5stack/M5DualKey-UserDemo) |
-| Home Assistant MQTT Button | [docs](https://www.home-assistant.io/integrations/button.mqtt/) |
-| Home Assistant MQTT Light | [docs](https://www.home-assistant.io/integrations/light.mqtt/) |
+| Home Assistant MQTT Binary Sensor | [docs](https://www.home-assistant.io/integrations/binary_sensor.mqtt/) |
+| Home Assistant automation — MQTT trigger | [docs](https://www.home-assistant.io/docs/automation/trigger/#mqtt-trigger) |
 | Zephyr Getting Started | [docs](https://docs.zephyrproject.org/latest/develop/getting_started/index.html) |
 | Zephyr boards (Espressif) | [docs](https://docs.zephyrproject.org/latest/boards/index.html#vendor-espressif) |
 
@@ -276,4 +277,4 @@ When the device is **connected by Bluetooth to a computer** and **not in provisi
 
 | # | Decision | Status |
 |---|----------|--------|
-| 1 | **MQTT topic and payload format** | **Resolved.** Key: [Home Assistant MQTT Button](https://www.home-assistant.io/integrations/button.mqtt/) — payload **PRESS**. LED: [Home Assistant MQTT Light](https://www.home-assistant.io/integrations/light.mqtt/) — state **ON**/**OFF**. |
+| 1 | **MQTT topic and payload format** | **Resolved.** Press: **`PRESS`** on `dualkey/button/{n}/action` (automation **trigger**). LED: **`ON`**/**`OFF`** retained on `dualkey/led/{n}/state` (**binary sensor**). No MQTT control of LEDs from HA. |

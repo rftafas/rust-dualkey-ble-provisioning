@@ -13,6 +13,7 @@
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/autoconf.h>
 #include <zephyr/kernel.h>
+#define LOG_LEVEL CONFIG_DUALKEY_LOG_LEVEL_PLATFORM
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/atomic.h>
 #include <zephyr/sys/util.h>
@@ -21,7 +22,7 @@
 #include "esp_prov/esp_prov.h"
 #endif
 
-LOG_MODULE_REGISTER(buttons, CONFIG_LOG_DEFAULT_LEVEL);
+LOG_MODULE_REGISTER(buttons);
 
 static const struct gpio_dt_spec sw0 = GPIO_DT_SPEC_GET(DT_ALIAS(sw0), gpios);
 static const struct gpio_dt_spec sw1 = GPIO_DT_SPEC_GET(DT_ALIAS(sw1), gpios);
@@ -97,7 +98,7 @@ static void prov_cancel_gpio_cb(const struct device *port, struct gpio_callback 
 		return;
 	}
 	/* Same gate as main-thread short press: noise / chatter on BOOT can fire dozens of
-	 * edges during SoftAP bring-up — each would call esp_prov_cancel_isr() without this.
+	 * edges during SoftAP bring-up -- each would call esp_prov_cancel_isr() without this.
 	 */
 	if (!esp_prov_user_cancel_may_run()) {
 		return;
@@ -314,8 +315,8 @@ int buttons_init(void)
 			return err;
 		}
 #endif
-		/* Physical falling edge: pull-up + active-low (DT) → press drives the pin low.
-		 * Prefer this over GPIO_INT_EDGE_TO_ACTIVE: logical “active” edge on ESP32 gpio
+		/* Physical falling edge: pull-up + active-low (DT) -> press drives the pin low.
+		 * Prefer this over GPIO_INT_EDGE_TO_ACTIVE: logical "active" edge on ESP32 gpio
 		 * + ACTIVE_LOW has been unreliable for firing the ISR on some builds.
 		 */
 		if (gpio_pin_interrupt_configure_dt(&sw0, GPIO_INT_EDGE_FALLING) != 0) {
