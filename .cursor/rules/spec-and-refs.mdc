@@ -5,8 +5,12 @@ alwaysApply: true
 
 # Spec and references
 
-- **Product behavior and scope** are defined in `docs/spec/product_spec.md`. When in doubt about goals, topics, or config, read the spec first.
-- **Rust setup and provisioning** live in `docs/rust/` (`env_setup.md`, `PROVISIONING_IMPL.md`).
-- **Rust debug history** (what we tried and what worked): `docs/rust/journal.md`.
-- **Hardware details** (pinout, datasheet): see `docs/spec/product_spec.md` and the C demo [M5DualKey-UserDemo](https://github.com/m5stack/M5DualKey-UserDemo).
-- **Doc index**: `docs/README.md`.
+- **Shared product behavior** — `docs/spec/product_spec.md` (gestures, MQTT, provisioning, LEDs, hardware). Read this first.
+- **Stack-specific implementation:**
+  - Rust — `docs/rust/rust_definitions.md` (code paths, topics, build links)
+  - Zephyr — `docs/zephyr/zephyr_definitions.md` (Kconfig, modules, alignment gaps)
+- **Rust setup and provisioning** — `docs/rust/env_setup.md`, `docs/rust/PROVISIONING_IMPL.md`
+- **Zephyr setup and build** — `docs/zephyr/env_setup.md`
+- **Debug journals** — `docs/rust/journal.md`, `docs/zephyr/journal.md`
+- **Hardware pinout** — `docs/spec/product_spec.md` and [M5DualKey-UserDemo](https://github.com/m5stack/M5DualKey-UserDemo)
+- **Doc index** — `docs/README.md`

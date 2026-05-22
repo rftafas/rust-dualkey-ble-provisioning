@@ -1,5 +1,5 @@
 ---
-description: After implementing a plan, write a per-plan scratch commit message with suggested git commands
+description: After implementing a plan, write a per-plan scratch commit message (title + body only)
 alwaysApply: true
 ---
 
@@ -9,20 +9,12 @@ When you finish implementing an **approved plan** (user asked to execute/impleme
 
 1. **Do not commit** unless the user explicitly asks.
 2. Create **`scratch/commit-message-<plan-slug>.md`** (kebab-case from plan title; one file per plan; never overwrite another plan’s file).
-3. File contents:
-   - Commit title + body for **this plan only**.
-   - A `---` separator, then **`## Suggested commit (review before running)`**.
-   - A plain list of repo-relative paths this plan touched, then:
-
-     ```powershell
-     git add -- <path1> <path2> ...
-     git commit -F scratch/commit-message-<plan-slug>.md
-     ```
-
-   - If the user said they will **amend**: use `git commit --amend -F scratch/commit-message-<plan-slug>.md` instead.
-4. **git add rules:** never suggest `git add -A` or `git add .`; list every path explicitly. Include new untracked paths; modified-only tracked files can use `git add -- <paths>`.
-5. **`scratch/` is gitignored** — forensic notes stay local; only list tracked project paths in `git add`.
-6. Tell the user where the scratch file is; do not run the commit commands.
-7. If the plan touched source targets (`rust/**`, etc.) and involved debugging, also follow `plan-journal.mdc`.
+3. **File contents = the commit message only:**
+   - First line: commit title.
+   - Blank line, then body (1–3 short paragraphs on **why**, for this plan only).
+   - **Do not** add a path list, `git add`, `git commit`, or other commands to the file — the file is passed to `git commit -F` as-is.
+4. Tell the user where the scratch file is. They stage changes (`git status` / `git add -- …`) and commit when ready, e.g. `git commit -F scratch/commit-message-<plan-slug>.md` (or `--amend -F …` if amending).
+5. **`scratch/` is gitignored** — keep forensic notes in separate scratch files if needed, not in the commit message file.
+6. If the plan touched source targets (`rust/**`, `zephyr/**`, etc.) and involved debugging, also follow `plan-journal.mdc`.
 
 **Exception:** skip scratch commit output when the only change is adding or editing this rule (`plan-commit.mdc`) unless the user asked for a demo.

@@ -1,6 +1,8 @@
 # Product spec: M5 Dual Key MQTT firmware
 
-Firmware for the M5 Dual Key (ESP32-S3): WiFi provisioning via SoftAP (Espressif protocomm), HTTP config page for MQTT, two toggle buttons with LEDs and MQTT reporting, and BLE HID to send 0/1 when connected to a computer. WiFi and BT coexist.
+Firmware for the M5 Dual Key (ESP32-S3): WiFi provisioning via the **Espressif ESP BLE Provisioning** app (**SoftAP and/or BLE** transport, Espressif protocomm), HTTP config page for MQTT, two toggle buttons with LEDs and MQTT reporting, and BLE HID to send 0/1 when connected to a computer. WiFi and BT coexist.
+
+Stack-specific implementation: [Rust](../rust/rust_definitions.md) · [Zephyr](../zephyr/zephyr_definitions.md)
 
 ---
 
@@ -14,7 +16,6 @@ Firmware for the M5 Dual Key (ESP32-S3): WiFi provisioning via SoftAP (Espressif
 - [Entering WiFi provisioning or Bluetooth pairing](#entering-wifi-provisioning-or-bluetooth-pairing)
 - [BT to computer](#bt-to-computer)
 - [Hardware](#hardware)
-- [Software](#software)
 - [Out of scope](#out-of-scope)
 - [References](#references)
 - [Open decisions](#open-decisions)
@@ -24,14 +25,13 @@ Firmware for the M5 Dual Key (ESP32-S3): WiFi provisioning via SoftAP (Espressif
 ## Product summary
 
 - **Device**: M5 Dual Key (SKU C147), ESP32-S3FN8, two mechanical push buttons, two RGB LEDs.
-- **Firmware**: DualKey product firmware (two implementations in this repo; **Rust** is integrated in round A, **Zephyr** planned).
-  - **Rust (`rust/`)**: `no_std` Rust (see [Software](#software)).
-  - Provision WiFi via the **Espressif ESP BLE Provisioning** app (SoftAP transport); configure **MQTT** via HTTP config page.
+- **Firmware**: DualKey product firmware — two implementations in this repo: [`rust/`](../../rust/) and [`zephyr/`](../../zephyr/).
+  - Provision WiFi via the **Espressif ESP BLE Provisioning** app (**SoftAP** or **BLE** transport); configure **MQTT** via HTTP config page.
   - **Normal operation**: Button and LED mechanics (toggle, state) always apply.
   - **Connected via WiFi** → device sends **MQTT** (key press, LED state).
   - **Connected via BT** and not in provisioning mode → sends **0/1** via BLE HID.
   - **WiFi and BT coexist**; one button press can drive both MQTT and HID when both links are up.
-  - Holding **button 1 alone for ~3 s** (see `LONG_HOLD_MS` in `button_panel.rs`) enters **WiFi provisioning**: **SoftAP** SSID **`PROV_DualKey`** and **BLE GATT** provisioning run **together**; the ESP BLE Provisioning app may use **SoftAP** or **BLE** transport (same PoP); no config wipe; 5 min timeout or cancel **reboots**.
+  - Holding **button 1 alone for ~3 s** enters **WiFi provisioning**: **SoftAP** SSID **`PROV_DualKey`** and **BLE GATT** provisioning run **together**; the ESP BLE Provisioning app may use **SoftAP** or **BLE** transport (same PoP); no config wipe; 5 min timeout or cancel **reboots**.
   - Holding **button 2 alone for ~3 s** clears the stored BLE bond, assigns a **new random BLE address**, and restarts the **BLE HID** stack so the host can pair fresh with **`DualKey`** (keyboard keys **0** / **1**). **No reboot** (only an internal stack restart). LEDs **blink blue** until pairing completes.
   - Holding **both buttons for ~3 s** performs a **factory reset**: clears WiFi credentials and BLE bond from NVS, then **reboots**.
   - **RGB status colors** (WS2812): based on **live** links (not NVS alone): **red** = no **IPv4** on Wi‑Fi (e.g. no DHCP yet) and no BLE HID link; **yellow** = HID connected but no Wi‑Fi IPv4; **orange** = Wi‑Fi has an address but no HID link; **green** = **both** IPv4 **and** HID; **blinking blue** = WiFi provisioning or Bluetooth pairing.
@@ -89,16 +89,13 @@ Entering provisioning does not wipe stored config.
 
 ## Provisioning
 
-The device gets WiFi credentials from the **Espressif ESP BLE Provisioning** app using the
-**SoftAP** transport.  There is no custom provisioning webpage.  Protocol is Espressif
-**protocomm** (sec1 + WiFi config protobuf) over **HTTP POST** to the device's AP.
-Implementation details (Rust): [PROVISIONING_IMPL.md](../rust/PROVISIONING_IMPL.md).
+The device gets WiFi credentials from the **Espressif ESP BLE Provisioning** app using **SoftAP and/or BLE** transport (same protocol). There is no custom provisioning webpage for WiFi credentials. Protocol is Espressif **protocomm** (sec1 + WiFi config protobuf) over **HTTP POST** to the device’s SoftAP and/or **GATT** writes on the BLE provisioning service.
 
-### SoftAP provisioning
+### Using the app (SoftAP or BLE)
 
 1. Hold **button 1 for ~3 s** — the device starts provisioning: WiFi AP **`PROV_DualKey`** and BLE **`PROV_DualKey`** (use either transport in the app).
-2. On your phone (SoftAP path): connect to the **`PROV_DualKey`** WiFi network.
-3. Open the **ESP BLE Provisioning** app, tap **Provision Device**, choose **SoftAP** transport.
+2. On your phone (**SoftAP** path): connect to the **`PROV_DualKey`** WiFi network.
+3. Open the **ESP BLE Provisioning** app, tap **Provision Device**, choose **SoftAP** or **BLE** transport.
 4. Enter PoP (proof-of-possession) **`abcd1234`** when prompted.
 5. Select your home WiFi network and enter its password — the app sends credentials to the device.
 6. Device saves credentials and reboots; LED turns green once it connects.
@@ -109,8 +106,10 @@ Or scan the QR code in the app's scanner instead of searching manually:
 {"ver":"v1","name":"PROV_DualKey","pop":"abcd1234","transport":"softap"}
 ```
 
+Use `"transport":"ble"` for the BLE path with the same `name` and `pop`.
+
 - **Phone app**: [Android (Play Store)](https://play.google.com/store/apps/details?id=com.espressif.provble) · [iOS (App Store)](https://apps.apple.com/us/app/esp-ble-provisioning/id1473590141)
-- **Protocol**: Espressif protocomm + SoftAP transport. See [ESP-IDF provisioning](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-reference/provisioning/wifi_provisioning.html), [Android provisioning repo](https://github.com/espressif/esp-idf-provisioning-android).
+- **Protocol**: Espressif protocomm. See [ESP-IDF provisioning](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-reference/provisioning/wifi_provisioning.html), [Android provisioning repo](https://github.com/espressif/esp-idf-provisioning-android).
 - **Concurrent transports:** SoftAP and BLE provisioning both run; whichever the phone completes first wins.
 
 ---
@@ -178,7 +177,7 @@ Implementation note: the Wi‑Fi column becomes “yes” after **DHCP has retur
 
 Each pixel’s **brightness** still reflects that button’s logical LED ON/OFF (dim when OFF, brighter when ON) so toggle feedback remains visible.
 
-While **WiFi provisioning** or **Bluetooth pairing** is active, both pixels **blink blue** (pairing in progress). Firmware uses a **`LedStripController`** (color, ON/OFF, Toggle, Blink) plus a **blink phase task**; the main loop calls `frame()` so only one place drives the WS2812. **`DualKeyButtons`** emits press edges and long-hold gestures; the **app** maps those to provisioning, pairing, and toggles.
+While **WiFi provisioning** or **Bluetooth pairing** is active, both pixels **blink blue** (pairing in progress).
 
 Example (Home Assistant–friendly):
 
@@ -234,19 +233,6 @@ When the device is **connected by Bluetooth to a computer** and **not in provisi
 
 ---
 
-## Software
-
-| Implementation | Path | Stack |
-|----------------|------|--------|
-| **Rust** (in repo) | [`rust/`](../../rust/) | `no_std` Rust; **esp-hal**, **esp-radio** (WiFi + BLE) |
-| **Zephyr** (integration pending) | `zephyr/` (local; not yet in upstream tree) | Zephyr RTOS — round B |
-
-**Rust provisioning:** Espressif protocomm over **SoftAP + HTTP** and **BLE GATT** concurrently (`rust/src/esp_prov/`). SSID and BLE name **`PROV_DualKey`**. Protocol: sec1 (Curve25519 + AES-256-CTR), WiFi config + scan protobuf. App: ESP BLE Provisioning (**SoftAP** or **BLE** transport). Protocol modules (`sec1.rs`, `protocomm.rs`) are transport-agnostic. Details: [PROVISIONING_IMPL.md](../rust/PROVISIONING_IMPL.md).
-- **MQTT**: no_std-capable MQTT client; config from NVS (set via config page). Reconnect to broker when WiFi is restored after disconnect. When WiFi or the broker is unavailable, key press and LED state MQTT messages are **dropped** (not queued) until connected.
-- **Reference**: For no_std provisioning ideas, see e.g. [esp32_rust_provisioning](https://github.com/mzakharo/esp32_rust_provisioning) (Rust WiFi provisioning on ESP32).
-
----
-
 ## Out of scope
 
 - **Chain expansion** / other nodes.
@@ -266,8 +252,8 @@ When the device is **connected by Bluetooth to a computer** and **not in provisi
 | M5DualKey-UserDemo (pinout, behavior) | [GitHub](https://github.com/m5stack/M5DualKey-UserDemo) |
 | Home Assistant MQTT Button | [docs](https://www.home-assistant.io/integrations/button.mqtt/) |
 | Home Assistant MQTT Light | [docs](https://www.home-assistant.io/integrations/light.mqtt/) |
-| Rust on ESP Book | [docs](https://docs.espressif.com/projects/rust/book/) |
-| no_std training | [docs](https://docs.esp-rs.org/no_std-training/) |
+| Rust stack definitions | [rust_definitions.md](../rust/rust_definitions.md) |
+| Zephyr stack definitions | [zephyr_definitions.md](../zephyr/zephyr_definitions.md) |
 | Root README (links) | [README](../../README.md) |
 
 ---

@@ -176,9 +176,15 @@ All paths below are relative to the **workspace location** (wherever that folder
 ├── docs/
 │   ├── README.md
 │   ├── rust-kickstart-with-ai.md # This file (or place at workspace root)
-│   └── spec/
-│       ├── product_spec.md
-│       └── env_setup.md
+│   ├── spec/
+│   │   └── product_spec.md       # Shared product behavior
+│   ├── rust/
+│   │   ├── env_setup.md
+│   │   └── rust_definitions.md   # Rust stack specifics
+│   └── zephyr/
+│       ├── env_setup.md
+│       ├── journal.md
+│       └── zephyr_definitions.md
 ├── scratch/
 ├── LICENSE
 └── README.md
@@ -186,7 +192,7 @@ All paths below are relative to the **workspace location** (wherever that folder
 
 - **&lt;project&gt;.code-workspace** — Add a Cursor/VS Code workspace file that includes the app folder (or the root) so the IDE and AI use the workspace location as the project root.
 - **app/** is the Cargo project (esp-generate output + our changes).  
-- **docs/** holds product spec (`docs/spec/`), Rust setup (`docs/rust/`), and this kickstart guide.  
+- **docs/** holds shared product spec (`docs/spec/`), Rust setup (`docs/rust/`), Zephyr docs (`docs/zephyr/`), and this kickstart guide.  
 - **scratch/** describes required tools; no ESP-IDF or toolchain is vendored.
 
 ---
@@ -232,7 +238,8 @@ espup install
 | **app/src/main.rs** | `no_std`/`no_main`, `esp_app_desc!()`, heap init, GPIO, RMT+WS2812, esp_rtos + esp_radio init, main loop and provisioning gate. |
 | **app/src/pins.rs** | GPIO constants. |
 | **docs/rust/env_setup.md** | Toolchain install, verify, build/flash, troubleshooting. |
-| **docs/spec/product_spec.md** | Product behavior, provisioning, MQTT, BLE HID, hardware. |
+| **docs/spec/product_spec.md** | Shared product behavior (all stacks). |
+| **docs/rust/rust_definitions.md** | Rust code paths, MQTT topics, stack references. |
 
 ---
 
@@ -283,6 +290,7 @@ Add a section to product_spec.md file, with a generic table like this one below.
 
 - **Environment setup and troubleshooting**: [docs/rust/env_setup.md](../../docs/rust/env_setup.md)
 - **Product spec (modes, MQTT, BLE HID, provisioning)**: [docs/spec/product_spec.md](../../docs/spec/product_spec.md)
+- **Rust stack definitions**: [docs/rust/rust_definitions.md](../../docs/rust/rust_definitions.md)
 - **Doc index**: [docs/README.md](../../docs/README.md)
 - **Tools and toolchain**: [scratch/README.md](scratch/README.md)  
 - **Repo overview**: [README.md](../../../README.md)

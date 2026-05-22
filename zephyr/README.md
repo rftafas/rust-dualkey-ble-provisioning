@@ -1,6 +1,6 @@
 # ESP BLE provisioning (Zephyr) — DualKey
 
-Zephyr RTOS application for the **M5 Stack Chain DualKey** (ESP32-S3): Wi‑Fi provisioning via the Espressif **ESP BLE Provisioning** stack, MQTT, BLE HID, and WS2812 status. Authoritative product behavior and pinout: [`references/product_spec.md`](references/product_spec.md).
+Zephyr RTOS application for the **M5 Stack Chain DualKey** (ESP32-S3): Wi‑Fi provisioning via the Espressif **ESP BLE Provisioning** stack, MQTT, BLE HID, and WS2812 status. Shared product behavior and pinout: [`docs/spec/product_spec.md`](../docs/spec/product_spec.md). Stack details: [`docs/zephyr/zephyr_definitions.md`](../docs/zephyr/zephyr_definitions.md).
 
 ---
 
@@ -34,7 +34,7 @@ Zephyr’s own options remain in **`prj.conf`** (networking, BLE, Wi‑Fi, heap,
 
 Provisioning logging (protocol hex, SoftAP wire taps) is **off** in default **`prj.conf`**. Enable only for bring-up.
 
-Further detail: [`references/product_spec.md`](references/product_spec.md) (gestures, MQTT topics, LED color mapping, QR JSON for the app).
+Further detail: [`docs/spec/product_spec.md`](../docs/spec/product_spec.md) (gestures, MQTT, LED mapping, QR JSON). Zephyr implementation gaps: [`docs/zephyr/zephyr_definitions.md`](../docs/zephyr/zephyr_definitions.md).
 
 ---
 
@@ -56,11 +56,12 @@ WS2812 is driven via **SPI** (`worldsemi,ws2812-spi` in the overlay). During Wi�
 
 | Document | Description |
 |----------|-------------|
-| [`references/product_spec.md`](references/product_spec.md) | Full product behavior, buttons/LEDs, MQTT, hardware |
+| [`../docs/spec/product_spec.md`](../docs/spec/product_spec.md) | Shared product behavior, buttons/LEDs, MQTT, hardware |
+| [`../docs/zephyr/zephyr_definitions.md`](../docs/zephyr/zephyr_definitions.md) | Zephyr stack — code paths, Kconfig, alignment |
 | [`modules/esp-provisioning/references/component.md`](modules/esp-provisioning/references/component.md) | Provisioning module — API, Kconfig, protocol |
 | [`modules/esp-provisioning/references/journal.md`](modules/esp-provisioning/references/journal.md) | Provisioning module — debugging notes |
-| [`references/env_setup.md`](references/env_setup.md) | Environment setup (Windows-oriented) |
-| [`references/journal.md`](references/journal.md) | Bring-up journal and fixes |
+| [`../docs/zephyr/env_setup.md`](../docs/zephyr/env_setup.md) | West workspace, build, flash |
+| [`../docs/zephyr/journal.md`](../docs/zephyr/journal.md) | Bring-up journal and fixes |
 
 ### Zephyr & Espressif
 
@@ -138,7 +139,7 @@ west build -- -DEXTRA_CONF_FILE=trace-app.conf
 | [`prj.conf`](prj.conf) | Zephyr + app Kconfig fragments. |
 | [`Kconfig`](Kconfig) | App-local menus and options (see [Local Kconfig](#local-kconfig-kconfig)). |
 | [`app.overlay`](app.overlay) | Devicetree: DualKey keys, WS2812 power, SPI WS2812 strip. |
-| [`references/`](references/) | Product spec, provisioning notes, journal, env setup. |
+| [`../docs/zephyr/`](../docs/zephyr/) | Env setup, journal, stack definitions |
 | `../zephyr/west.yml` | Upstream West manifest (module pins); OS version = **`zephyr/`** Git checkout + **`west update`**. |
 
 ## Zephyr upstream clone (optional)

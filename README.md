@@ -21,7 +21,7 @@ Power switch must be **RUN** (keys are active-low: press = low).
 
 During **provisioning** or **BT re-pair**, MQTT / normal HTTP config server / BLE HID are not in normal service.
 
-Full behavior, MQTT topics, and LED mapping: [docs/spec/product_spec.md](docs/spec/product_spec.md).
+Full behavior, MQTT topics, and LED mapping: [docs/spec/product_spec.md](docs/spec/product_spec.md) (stack details: [Rust](docs/rust/rust_definitions.md), [Zephyr](docs/zephyr/zephyr_definitions.md)).
 
 ---
 
@@ -38,7 +38,8 @@ Full behavior, MQTT topics, and LED mapping: [docs/spec/product_spec.md](docs/sp
 
 - Open [`dualkey-provisioning.code-workspace`](dualkey-provisioning.code-workspace) in Cursor/VS Code (rust-analyzer + build tasks)
 - [docs/README.md](docs/README.md) — index
-- [docs/spec/product_spec.md](docs/spec/product_spec.md) — product behavior
+- [docs/spec/product_spec.md](docs/spec/product_spec.md) — shared product behavior
+- [docs/rust/rust_definitions.md](docs/rust/rust_definitions.md) · [docs/zephyr/zephyr_definitions.md](docs/zephyr/zephyr_definitions.md) — per-stack implementation
 
 ---
 

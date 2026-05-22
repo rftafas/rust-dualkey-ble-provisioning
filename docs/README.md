@@ -6,7 +6,9 @@ Product and implementation docs for the M5 Dual Key (DualKey) firmware.
 
 | Document | Description |
 |----------|-------------|
-| [spec/product_spec.md](spec/product_spec.md) | Scope, hardware, MQTT, provisioning, BLE HID, operating modes |
+| [spec/product_spec.md](spec/product_spec.md) | Shared product behavior — gestures, MQTT, provisioning, LEDs, hardware |
+| [rust/rust_definitions.md](rust/rust_definitions.md) | Rust stack — code paths, topics, build links |
+| [zephyr/zephyr_definitions.md](zephyr/zephyr_definitions.md) | Zephyr stack — Kconfig, modules, alignment gaps |
 
 ## Rust (`rust/`)
 
@@ -18,15 +20,16 @@ Product and implementation docs for the M5 Dual Key (DualKey) firmware.
 
 Kickstart / AI onboarding: [rust/rust-espressif-ai-starter-prompt.md](rust/rust-espressif-ai-starter-prompt.md).
 
-## Zephyr (`zephyr/`)
+## Zephyr (`zephyr/` app + `docs/zephyr/`)
 
 | Document | Description |
 |----------|-------------|
-| [zephyr/env_setup.md](zephyr/env_setup.md) | `ZEPHYRPROJECTS`, West classic layout, manifest migration, IDE multi-root |
-
-Implementation journal: [`zephyr/references/journal.md`](../zephyr/references/journal.md) in the app tree.
+| [zephyr/env_setup.md](zephyr/env_setup.md) | West workspace, junction, build, flash, overlay |
+| [zephyr/journal.md](zephyr/journal.md) | Debug history — integration and bring-up |
+| [zephyr/zephyr_definitions.md](zephyr/zephyr_definitions.md) | Stack-specific implementation details |
 
 ## Repository
 
 - [Root README](../README.md) — product overview and implementation index
 - [rust/README.md](../rust/README.md) — build and flash (Rust)
+- [zephyr/README.md](../zephyr/README.md) — app overview (Zephyr)

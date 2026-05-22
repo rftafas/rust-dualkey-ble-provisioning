@@ -4,7 +4,7 @@
  * DualKey hardware map on top of ESP32-S3-DevKitC (procpu).
  * Example: west build -b esp32s3_devkitc/esp32s3/procpu .
  *
- * Pin map (see references/product_spec.md):
+ * Pin map (see docs/spec/product_spec.md):
  *   KEY_1: GPIO0, KEY_2: GPIO17, WS2812 DIN: GPIO21 (SPI2 MOSI), WS2812_PWR: SOC GPIO40 (&gpio1 pin 8)
  *
  * Console: on-chip USB Serial/JTAG (CDC-ACM on the USB port), not UART0 on GPIO43/44.

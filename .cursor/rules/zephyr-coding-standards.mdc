@@ -1,6 +1,6 @@
 ---
 description: Zephyr RTOS coding style and upstream contribution hygiene (checkpatch, docs).
-alwaysApply: true
+globs: zephyr/**/*
 ---
 
 # Zephyr coding standards (reference)
@@ -19,7 +19,8 @@ When writing or reviewing code intended to match **Zephyr** (including patches l
 
 ## Workspace boundary
 
-- This workspace’s rule **“no Zephyr tree edits without explicit permission”** still applies: do not modify files under **`zephyr/`** unless the user allows it in the same request. Preparing an upstream patch **in chat** or in a branch the user owns is fine; applying it to a shared Zephyr checkout requires permission.
+- This workspace’s rule **“no Zephyr tree edits without explicit permission”** still applies: do not modify files under **`ZEPHYR_BASE`** (the West OS checkout, e.g. `C:\Projetos\zephyrprojects\zephyr`) unless the user allows it in the same request. Preparing an upstream patch **in chat** or in a branch the user owns is fine; applying it to a shared Zephyr checkout requires permission.
+- The monorepo app folder **`zephyr/`** (sources, `prj.conf`, `app.overlay`) is **application code** — edit freely per product rules.
 
 ## Application code in this repo
 

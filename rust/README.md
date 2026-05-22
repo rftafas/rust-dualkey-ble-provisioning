@@ -2,7 +2,7 @@
 
 `no_std` Rust application for the M5 Dual Key (ESP32-S3). Build and flash from this directory.
 
-**Product behavior** (gestures, MQTT, provisioning, BLE HID): [docs/spec/product_spec.md](../docs/spec/product_spec.md) and [root README](../README.md).
+**Product behavior** (gestures, MQTT, provisioning, BLE HID): [docs/spec/product_spec.md](../docs/spec/product_spec.md), [rust_definitions.md](../docs/rust/rust_definitions.md), and [root README](../README.md).
 
 ---
 

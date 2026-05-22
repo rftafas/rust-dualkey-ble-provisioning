@@ -138,4 +138,41 @@ west flash
 
 Or use IDE tasks **zephyr: west update** / **zephyr: build** in the workspace file.
 
-Implementation journal: [`zephyr/references/journal.md`](../../zephyr/references/journal.md).
+Implementation journal: [journal.md](journal.md).
+
+---
+
+## 8. Board target and devicetree (ESP32-S3)
+
+Until a dedicated **M5 Dual Key** board exists in upstream Zephyr, this app uses [`zephyr/app.overlay`](../../zephyr/app.overlay) (pinned in [`zephyr/CMakeLists.txt`](../../zephyr/CMakeLists.txt) via `DTC_OVERLAY_FILE`) on a generic ESP32-S3 dev kit:
+
+| Zephyr board (PROCPU) | Notes |
+|----------------------|--------|
+| `esp32s3_devkitc/esp32s3/procpu` | ESP32-S3-DevKitC; default `BOARD` in CMakeLists; overlay pin map |
+
+The overlay maps the **two keys** (GPIO0, GPIO17) and **WS2812** (`worldsemi,ws2812-spi` on SPI2, MOSI GPIO21; GPIO40 power enable via `gpio-hog`) from [product spec](../spec/product_spec.md). UART is not used for app I/O; GPIO17 is key 2, not UART1. Kconfig is consolidated in [`zephyr/prj.conf`](../../zephyr/prj.conf); see [journal.md](journal.md) if overlays seem ignored.
+
+See [Zephyr boards — Espressif](https://docs.zephyrproject.org/latest/boards/index.html#vendor-espressif) for flashing and **procpu** qualifiers.
+
+**Zephyr OS patch hygiene:** follow [Contributing](https://docs.zephyrproject.org/latest/contribute/index.html), run `scripts/checkpatch.pl` on patches before submitting. Do not edit the **Zephyr OS tree** (`ZEPHYR_BASE`) unless you explicitly allow it (see `.cursor/rules/no-zephyr-tree-edits-without-permission.mdc`). Application-only changes stay under monorepo `zephyr/`.
+
+---
+
+## 9. Logging and serial console
+
+[`zephyr/prj.conf`](../../zephyr/prj.conf) enables **`CONFIG_LOG_MODE_MINIMAL`**, **console**, and **`CONFIG_SERIAL`** while WiFi provisioning and gestures are under development. The **USB CDC** port from the overlay carries that console. For a production build without serial, set `CONFIG_LOG=n`, `CONFIG_CONSOLE=n`, `CONFIG_SERIAL=n`, `CONFIG_UART_CONSOLE=n` and rely on **WS2812** status.
+
+If the default flash port is wrong on Windows:
+
+```powershell
+$env:ESPPORT = "COM6"
+west flash
+```
+
+---
+
+## 10. Troubleshooting
+
+See **[journal.md](journal.md)** — lab notebook for workspace, build, devicetree overlays, Windows `esptool.py` / `PATHEXT`, serial port, SDK paths, and integration fixes.
+
+For protocol and WiFi/BLE behavior while debugging, see [product spec](../spec/product_spec.md), [zephyr_definitions.md](zephyr_definitions.md), and [`zephyr/modules/esp-provisioning/references/journal.md`](../../zephyr/modules/esp-provisioning/references/journal.md).

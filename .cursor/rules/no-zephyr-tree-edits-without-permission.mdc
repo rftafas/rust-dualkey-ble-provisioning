@@ -1,0 +1,37 @@
+---
+description: Do not modify Zephyr RTOS sources unless the user explicitly allows it in the request.
+alwaysApply: true
+---
+
+# Zephyr OS tree — no edits without explicit permission
+
+**Do not create, edit, move, or delete files under the Zephyr RTOS checkout** unless the user **explicitly** allows it in the same request (e.g. “you may patch `drivers/wifi/esp32/...`”, “upstream PR”, “fix in Zephyr”).
+
+## What counts as “Zephyr OS files”
+
+- The **West OS tree** at **`ZEPHYR_BASE`** (e.g. `C:\Projetos\zephyrprojects\zephyr`): drivers, subsys, samples, boards shipped with Zephyr, Kconfig under that tree, etc.
+- **Not** covered: this monorepo’s **application** folder **`zephyr/`** (`zephyr/src/`, `zephyr/prj.conf`, `zephyr/app.overlay`, app Kconfig), the esp-provisioning **module** under `zephyr/modules/`, or West manifest config in `zephyrprojects/.west/`.
+
+## What to do instead
+
+- Prefer **application** changes: `zephyr/src/`, `zephyr/prj.conf`, `zephyr/app.overlay`, Kconfig in the app, module code outside the OS tree.
+- If the fix truly belongs in Zephyr OS: **describe** the change, show a minimal patch in chat, or ask the user to allow a Zephyr edit — do **not** apply it until they do.
+
+## Rationale
+
+Local Zephyr OS edits are easy to lose on `west update`, diverge from upstream, and hide the real fix boundary between product code and OS.
+
+---
+
+# Always document findings in the journal
+
+**After every non-trivial fix, discovery, or design decision, add an entry to `docs/zephyr/journal.md`.**
+
+This includes (but is not limited to):
+- Root causes found for bugs or crashes
+- Driver or kernel behaviour that surprised us
+- Design directions or constraints agreed with the user
+- Workarounds with a known better long-term fix
+- Anything that would waste time to rediscover
+
+Entry format: short heading, **Symptom / Root cause / Fix** (or **Context / Direction** for design notes). Keep it concise — a few sentences is enough. The goal is that anyone reading the journal can avoid repeating past investigation.

@@ -177,6 +177,7 @@ button, power-on, NVS empty, or any other event without changing the crate.
 ## Further reading
 
 - [product_spec.md](../spec/product_spec.md) — user-facing provisioning + product modes
+- [rust_definitions.md](rust_definitions.md) — Rust code paths and MQTT topics
 - [ESP-IDF provisioning](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-reference/provisioning/wifi_provisioning.html)
 - [ESP-IDF protocomm](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-reference/provisioning/protocomm.html)
 - [esp-idf-provisioning-android](https://github.com/espressif/esp-idf-provisioning-android) — app source; protocomm message shapes

@@ -8,4 +8,4 @@ globs: rust/**/*
 - **Device**: M5 Dual Key (SKU C147), ESP32-S3FN8, two mechanical push buttons, two RGB LEDs.
 - **Buttons**: Push buttons (momentary), not switches.
 - **Pinout**: See `docs/spec/product_spec.md` and the C demo [M5DualKey-UserDemo](https://github.com/m5stack/M5DualKey-UserDemo) for GPIO pins and wiring.
-- **Product behavior** (gestures, MQTT, BLE HID, provisioning, LEDs): `docs/spec/product_spec.md` — do not duplicate here.
+- **Product behavior** (gestures, MQTT, BLE HID, provisioning, LEDs): `docs/spec/product_spec.md` — do not duplicate here. Stack code paths: `docs/rust/rust_definitions.md`, `docs/zephyr/zephyr_definitions.md`.
